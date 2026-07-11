@@ -134,7 +134,16 @@ pub(crate) async fn spawn_mpc_party(
 
     let program_name = format!("auction_n-{num_parties}");
     let mut cmd = Command::new(format!("{mp_spdz_dir}/{protocol_binary}"));
-    cmd.current_dir(mp_spdz_dir)
+    // MP-SPDZ binaries link against libraries in <MP-SPDZ>/local/lib (e.g. a
+    // pinned boost) that may no longer exist system-wide; prepend it so the
+    // spawn does not depend on the caller's environment.
+    let local_lib = format!("{mp_spdz_dir}/local/lib");
+    let ld_library_path = match std::env::var("LD_LIBRARY_PATH") {
+        Ok(existing) if !existing.is_empty() => format!("{local_lib}:{existing}"),
+        _ => local_lib,
+    };
+    cmd.env("LD_LIBRARY_PATH", ld_library_path)
+        .current_dir(mp_spdz_dir)
         .arg("-p")
         .arg(party_id.to_string());
     // replicated-ring-party.x is fixed at 3 parties (no -N flag).
