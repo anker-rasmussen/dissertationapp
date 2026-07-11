@@ -727,17 +727,17 @@ fn parse_bench_lines(lines: &[String]) -> BenchMetrics {
     m
 }
 
-/// Parse the seller's `"Parsed winner party ID from MPC output: {pid}"` log
-/// line (emitted by `mpc_execution::parse_seller_mpc_output`).
-fn extract_winner_party_id(lines: &[String]) -> Option<usize> {
-    const MARKER: &str = "Parsed winner party ID from MPC output: ";
+/// Determine from a bidder node's stderr whether its MPC result handler
+/// reported a win or a loss (log lines emitted by
+/// `mpc_verification::handle_bidder_mpc_result`). Returns `None` when the
+/// node never reached an MPC result.
+fn extract_won_lost(lines: &[String]) -> Option<bool> {
     for line in lines {
-        if let Some(idx) = line.find(MARKER) {
-            let rest = &line[idx + MARKER.len()..];
-            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-            if let Ok(pid) = digits.parse::<usize>() {
-                return Some(pid);
-            }
+        if line.contains("I won - waiting for seller's challenge") {
+            return Some(true);
+        }
+        if line.contains("I lost - cleaning up route manager") {
+            return Some(false);
         }
     }
     None
@@ -967,14 +967,26 @@ fn unix_now() -> u64 {
 // ── Git / host metadata ──────────────────────────────────────────────
 
 fn short_hostname() -> String {
-    Command::new("hostname")
-        .arg("-s")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    // `hostname` is not installed on minimal systems (e.g. Arch without
+    // inetutils); fall back to /etc/hostname, then `uname -n`.
+    let from_cmd = |cmd: &str, args: &[&str]| {
+        Command::new(cmd)
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    from_cmd("hostname", &["-s"])
+        .or_else(|| {
+            std::fs::read_to_string("/etc/hostname")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| from_cmd("uname", &["-n"]))
         .unwrap_or_else(|| "unknown".to_string())
 }
 
@@ -1104,9 +1116,12 @@ fn playground_restart(desired_nodes: u32, warmup_secs: u64) -> anyhow::Result<st
 
     eprintln!("[bench] Restarting playground devnet (desired size: {desired_nodes})...");
 
-    // Kill any existing playground / veilid-server processes
+    // Kill any existing playground / veilid-server processes.
+    // NOTE: exact comm-name match (-x), NOT -f: full-cmdline matching kills
+    // the invoking shell whenever its command line mentions the pattern
+    // (e.g. `MPC_PROTOCOL=mascot-party.x ... bench-auction` in a Makefile).
     let _ = Command::new("pkill")
-        .args(["-9", "-f", "veilid-server"])
+        .args(["-9", "-x", "veilid-server"])
         .status();
     std::thread::sleep(Duration::from_millis(500));
 
@@ -1554,9 +1569,19 @@ fn apply_final_metrics(
     let mut tunnel_sent_total = seller_metrics.tunnel_bytes_sent;
     let mut tunnel_recv_total = seller_metrics.tunnel_bytes_recv;
     let mut app_calls_sent_total = seller_metrics.app_calls_sent;
+    let mut winner_node_outcome: Option<bool> = None;
 
-    for p in participants.iter().skip(1) {
-        let m = parse_bench_lines(&p.take_stderr_lines());
+    for (idx, p) in participants.iter().enumerate().skip(1) {
+        let lines = p.take_stderr_lines();
+        // The last-spawned bidder places the highest bid, so the MPC output
+        // is correct iff that node's own result handling logged a win.
+        // (Party IDs are assigned by bid timestamp, which is nondeterministic
+        // under concurrent bid placement, so the seller's winner-party-id log
+        // line cannot be compared against a fixed expected index.)
+        if idx == num_parties - 1 {
+            winner_node_outcome = extract_won_lost(&lines);
+        }
+        let m = parse_bench_lines(&lines);
         if let Some(w) = m.mpc_wall_secs {
             mpc_wall_max = Some(mpc_wall_max.map_or(w, |cur: f64| cur.max(w)));
         }
@@ -1580,12 +1605,7 @@ fn apply_final_metrics(
     row.tunnel_bytes_recv = tunnel_recv_total;
     row.app_calls_sent = app_calls_sent_total;
 
-    // Highest bid is placed by the last bidder (see bid amount assignment
-    // in run_auction_iteration), so the expected winner party ID is always
-    // num_parties - 1.
-    let expected_winner_pid = num_parties - 1;
-    row.mpc_output_correct =
-        extract_winner_party_id(&seller_lines).map(|pid| pid == expected_winner_pid);
+    row.mpc_output_correct = winner_node_outcome;
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1606,18 +1626,18 @@ async fn run_auction_iteration(
     // Local-only by design: remote participants (BENCH_REMOTE_HOSTS) are
     // torn down individually via HeadlessParticipant::Drop killing their ssh
     // child, not by pattern-matching process names on a remote host.
-    let _ = Command::new("pkill")
-        .args(["-9", "-f", "mascot-party.x"])
-        .status();
-    let _ = Command::new("pkill")
-        .args(["-9", "-f", "shamir-party.x"])
-        .status();
-    let _ = Command::new("pkill")
-        .args(["-9", "-f", "replicated-ring-party.x"])
-        .status();
-    let _ = Command::new("pkill")
-        .args(["-9", "-f", "market-headless"])
-        .status();
+    // Exact comm-name match (-x), NOT -f: full-cmdline matching kills the
+    // invoking shell whenever its own command line mentions a pattern (e.g.
+    // `MPC_PROTOCOL=mascot-party.x`). The kernel comm name is truncated to
+    // 15 chars, hence "replicated-ring" for replicated-ring-party.x.
+    for name in [
+        "mascot-party.x",
+        "shamir-party.x",
+        "replicated-ring",
+        "market-headless",
+    ] {
+        let _ = Command::new("pkill").args(["-9", "-x", name]).status();
+    }
     // Wait for processes to fully exit and release ports
     std::thread::sleep(Duration::from_millis(500));
 
@@ -1843,16 +1863,15 @@ mod tests {
     }
 
     #[test]
-    fn extract_winner_party_id_parses_seller_log_line() {
-        let lines = vec![
-            "some other line".to_string(),
-            "2026-01-01T00:00:00Z INFO Parsed winner party ID from MPC output: 4".to_string(),
+    fn extract_won_lost_detects_mpc_result_lines() {
+        let won = vec![
+            "noise".to_string(),
+            "2026-01-01T00:00:00Z INFO I won - waiting for seller's challenge (WinnerDecryptionRequest)".to_string(),
         ];
-        assert_eq!(extract_winner_party_id(&lines), Some(4));
-        assert_eq!(
-            extract_winner_party_id(&["no marker here".to_string()]),
-            None
-        );
+        assert_eq!(extract_won_lost(&won), Some(true));
+        let lost = vec!["INFO I lost - cleaning up route manager".to_string()];
+        assert_eq!(extract_won_lost(&lost), Some(false));
+        assert_eq!(extract_won_lost(&["no marker".to_string()]), None);
     }
 
     #[test]
