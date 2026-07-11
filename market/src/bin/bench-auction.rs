@@ -25,7 +25,8 @@ struct BenchConfig {
     auction_duration_secs: u64,
     out_path: PathBuf,
     skip_devnet_restart: bool,
-    warmup_secs: u64,
+    devnet_mode: DevnetMode,
+    warmup: WarmupConfig,
 }
 
 impl BenchConfig {
@@ -40,7 +41,114 @@ impl BenchConfig {
                     .unwrap_or_else(|_| "bench-results/veilid_auction.csv".into()),
             ),
             skip_devnet_restart: std::env::var("BENCH_SKIP_DEVNET_RESTART").is_ok(),
-            warmup_secs: env_or("BENCH_WARMUP_SECS", 20),
+            devnet_mode: DevnetMode::from_env(),
+            warmup: WarmupConfig::from_env(),
+        }
+    }
+}
+
+/// Devnet lifecycle policy across iterations (`BENCH_DEVNET_MODE`).
+///
+/// `Cold` (default) restarts the playground devnet before every iteration -
+/// the original/safe behaviour: each trial gets a fresh routing table with
+/// no stale peer state left over from a previous protocol/party count.
+/// `Warm` only restarts when `devnet_nodes` changes between iterations,
+/// reusing the already-converged devnet across the (protocol, party count,
+/// iteration) grid for that size - much faster for sweeps that hold devnet
+/// size constant, at the cost of accumulated state (old routes, DHT records)
+/// from prior trials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DevnetMode {
+    Cold,
+    Warm,
+}
+
+impl DevnetMode {
+    fn from_env() -> Self {
+        match std::env::var("BENCH_DEVNET_MODE").ok().as_deref() {
+            Some("warm") => Self::Warm,
+            _ => Self::Cold,
+        }
+    }
+}
+
+/// Warmup duration policy applied after the playground's ports all answer
+/// TCP connects and before the harness starts spawning participants (the
+/// final sleep in `playground_restart`).
+///
+/// WP5 asked us to investigate a convergence-gated `"converged"` mode that
+/// would poll each devnet node's peer/attachment counts until they
+/// stabilise. That signal doesn't cheaply exist here: `veilid-remote-api`
+/// turned out to be the *server*-side implementation of veilid-server's IPC
+/// JSON-RPC (used internally by `client_api.rs`), not a client library the
+/// harness could link against; the only actual client is `veilid-cli`'s
+/// bespoke IPC protocol (`client_api_connection.rs`), and the debug command
+/// that exposes routing-table health (`debug buckets`) returns a
+/// human-oriented text dump with no stable, parseable format - a poor poll
+/// target for an automated harness. veilid-server also never logs
+/// peer/attachment-state counts at `info` level (only reachable through that
+/// same debug API), so there's no log line to grep either. Both routes would
+/// require either shipping/parsing `veilid-cli`'s fragile text output or
+/// hand-rolling its IPC protocol - neither is "cheap". We implement
+/// `"scaled"` instead: warmup time grows with devnet size, since a bigger
+/// devnet's full-mesh bootstrap genuinely does take longer to settle, without
+/// depending on a readiness API that doesn't exist yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WarmupMode {
+    Fixed,
+    Scaled,
+}
+
+impl WarmupMode {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fixed => "fixed",
+            Self::Scaled => "scaled",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct WarmupConfig {
+    mode: WarmupMode,
+    /// Seconds used when `mode == Fixed` (`BENCH_WARMUP_SECS`, default 20).
+    fixed_secs: u64,
+    /// `"scaled"` base seconds before the per-node term (`BENCH_WARMUP_BASE_SECS`).
+    base_secs: u64,
+    /// `"scaled"` per-node contribution, in milliseconds (`BENCH_WARMUP_PER_NODE_MS`).
+    per_node_ms: u64,
+}
+
+impl WarmupConfig {
+    fn from_env() -> Self {
+        // An explicit BENCH_WARMUP_SECS always means "fixed", regardless of
+        // BENCH_WARMUP_MODE - it's the one override knob that always wins.
+        let explicit_fixed_secs: Option<u64> = std::env::var("BENCH_WARMUP_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok());
+        let mode = if explicit_fixed_secs.is_some() {
+            WarmupMode::Fixed
+        } else {
+            match std::env::var("BENCH_WARMUP_MODE").ok().as_deref() {
+                Some("fixed") => WarmupMode::Fixed,
+                _ => WarmupMode::Scaled,
+            }
+        };
+        Self {
+            mode,
+            fixed_secs: explicit_fixed_secs.unwrap_or(20),
+            base_secs: env_or("BENCH_WARMUP_BASE_SECS", 10),
+            per_node_ms: env_or("BENCH_WARMUP_PER_NODE_MS", 500),
+        }
+    }
+
+    /// Warmup duration to actually apply for a devnet of `devnet_nodes` size.
+    fn secs_for(&self, devnet_nodes: u32) -> u64 {
+        match self.mode {
+            WarmupMode::Fixed => self.fixed_secs,
+            WarmupMode::Scaled => {
+                self.base_secs + (self.per_node_ms * u64::from(devnet_nodes)) / 1000
+            }
         }
     }
 }
@@ -100,6 +208,11 @@ struct HeadlessParticipant {
     stdout: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
     stderr_lines: Arc<Mutex<Vec<String>>>,
     offset: u16,
+    /// True when this participant was spawned over SSH on a remote host
+    /// (`BENCH_REMOTE_HOSTS`). Remote children have no local `/proc` entry,
+    /// so RSS telemetry is skipped for them, and cleanup relies solely on
+    /// dropping the local `ssh` child rather than local pkill patterns.
+    is_remote: bool,
 }
 
 impl HeadlessParticipant {
@@ -108,7 +221,29 @@ impl HeadlessParticipant {
     /// protocol binary are inherited deterministically from the harness run,
     /// rather than depending on whatever the child process happens to
     /// default to.
-    async fn spawn(offset: u16, hop_count: usize, protocol_binary: &str) -> anyhow::Result<Self> {
+    ///
+    /// When `remote` is configured and `offset` falls inside one of its host
+    /// ranges, the node is spawned over SSH on that host instead of locally.
+    async fn spawn(
+        offset: u16,
+        hop_count: usize,
+        protocol_binary: &str,
+        remote: Option<&RemoteConfig>,
+    ) -> anyhow::Result<Self> {
+        match remote.and_then(|r| r.resolve(offset).map(|host| (r, host))) {
+            Some((remote_cfg, host)) => {
+                Self::spawn_remote(offset, hop_count, protocol_binary, host, remote_cfg).await
+            }
+            None => Self::spawn_local(offset, hop_count, protocol_binary).await,
+        }
+    }
+
+    /// Spawns a headless node as a direct local child process.
+    async fn spawn_local(
+        offset: u16,
+        hop_count: usize,
+        protocol_binary: &str,
+    ) -> anyhow::Result<Self> {
         let binary_path = find_headless_binary()?;
 
         eprintln!(
@@ -116,11 +251,47 @@ impl HeadlessParticipant {
             binary_path.display()
         );
 
-        let mut child = tokio::process::Command::new(&binary_path)
-            .arg("--offset")
+        let mut cmd = tokio::process::Command::new(&binary_path);
+        cmd.arg("--offset")
             .arg(offset.to_string())
             .env(config::MPC_ROUTE_HOP_COUNT_ENV, hop_count.to_string())
-            .env(config::MPC_PROTOCOL_ENV, protocol_binary)
+            .env(config::MPC_PROTOCOL_ENV, protocol_binary);
+
+        Self::finish_spawn(cmd, offset, false).await
+    }
+
+    /// Spawns a headless node on a remote host over SSH. stdin/stdout/stderr
+    /// are piped exactly like a local spawn - SSH forwards them
+    /// transparently, so the JSON line protocol and `BENCH:` stderr capture
+    /// both work unmodified over the SSH session. See `build_ssh_argv` for
+    /// the exact argv/env this constructs.
+    async fn spawn_remote(
+        offset: u16,
+        hop_count: usize,
+        protocol_binary: &str,
+        host: &RemoteHostRange,
+        remote_cfg: &RemoteConfig,
+    ) -> anyhow::Result<Self> {
+        eprintln!(
+            "[bench] Spawning headless node (offset={offset}) via ssh on {} from {}",
+            host.user_host, remote_cfg.binary
+        );
+
+        let argv = build_ssh_argv(offset, hop_count, protocol_binary, host, remote_cfg);
+        let mut cmd = tokio::process::Command::new("ssh");
+        cmd.args(&argv);
+
+        Self::finish_spawn(cmd, offset, true).await
+    }
+
+    /// Shared plumbing for both spawn paths: stdio wiring, the stderr drain
+    /// task, and the `Ready` handshake.
+    async fn finish_spawn(
+        mut cmd: tokio::process::Command,
+        offset: u16,
+        is_remote: bool,
+    ) -> anyhow::Result<Self> {
+        let mut child = cmd
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -166,6 +337,7 @@ impl HeadlessParticipant {
             stdout,
             stderr_lines,
             offset,
+            is_remote,
         })
     }
 
@@ -311,6 +483,171 @@ fn find_headless_binary() -> anyhow::Result<PathBuf> {
                 candidates.iter().map(|p| p.display().to_string()).collect::<Vec<_>>()
             )
         })
+}
+
+// ── Multi-host (SSH remote participants) ────────────────────────────
+//
+// `BENCH_REMOTE_HOSTS` lets participants be spawned on other machines over
+// SSH instead of locally, joining the same (locally-hosted) devnet over
+// Tailscale. This reuses exactly the ipspoof-over-tailscale mechanism
+// documented in `market/join-tailnet.sh`: Veilid classifies Tailscale's
+// 100.64.0.0/10 CGNAT range as non-global, so devnet nodes can't advertise
+// real Tailscale addresses and get valid dial info. Instead every node
+// (local or remote) keeps advertising the devnet's fake `1.2.3.X` addresses,
+// and `libveilid_ipspoof` (LD_PRELOAD) transparently rewrites them to/from
+// the devnet host's real Tailscale IP (`IPSPOOF_TARGET_IP`) at the socket
+// layer. `join-tailnet.sh` does this for one interactive node; here we do it
+// for however many of the harness's participant offsets land in a remote
+// range.
+
+/// One `user@host:first_offset-last_offset` entry from `BENCH_REMOTE_HOSTS`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RemoteHostRange {
+    user_host: String,
+    first_offset: u16,
+    last_offset: u16,
+}
+
+impl RemoteHostRange {
+    fn contains(&self, offset: u16) -> bool {
+        (self.first_offset..=self.last_offset).contains(&offset)
+    }
+}
+
+/// Parses `BENCH_REMOTE_HOSTS`: comma-separated `user@host:first-last`
+/// entries, e.g. `broadcom@100.64.0.2:26-30,broadcom@100.64.0.3:31-35`.
+fn parse_remote_hosts(spec: &str) -> anyhow::Result<Vec<RemoteHostRange>> {
+    spec.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|entry| {
+            let (user_host, range) = entry.rsplit_once(':').ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Invalid BENCH_REMOTE_HOSTS entry '{entry}': expected user@host:first-last"
+                )
+            })?;
+            let (first_str, last_str) = range.split_once('-').ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Invalid BENCH_REMOTE_HOSTS entry '{entry}': offset range must be 'first-last'"
+                )
+            })?;
+            let first_offset: u16 = first_str.parse().map_err(|e| {
+                anyhow::anyhow!("Invalid first offset in BENCH_REMOTE_HOSTS entry '{entry}': {e}")
+            })?;
+            let last_offset: u16 = last_str.parse().map_err(|e| {
+                anyhow::anyhow!("Invalid last offset in BENCH_REMOTE_HOSTS entry '{entry}': {e}")
+            })?;
+            if first_offset > last_offset {
+                anyhow::bail!(
+                    "Invalid BENCH_REMOTE_HOSTS entry '{entry}': first offset {first_offset} > last offset {last_offset}"
+                );
+            }
+            Ok(RemoteHostRange {
+                user_host: user_host.to_string(),
+                first_offset,
+                last_offset,
+            })
+        })
+        .collect()
+}
+
+/// Finds which configured remote host (if any) owns `offset`.
+fn resolve_remote_host(offset: u16, hosts: &[RemoteHostRange]) -> Option<&RemoteHostRange> {
+    hosts.iter().find(|h| h.contains(offset))
+}
+
+/// Multi-host configuration, present only when `BENCH_REMOTE_HOSTS` is set.
+#[derive(Debug)]
+struct RemoteConfig {
+    hosts: Vec<RemoteHostRange>,
+    /// Remote absolute path to the `market-headless` binary
+    /// (`BENCH_REMOTE_BINARY`; defaults to the same absolute path resolved
+    /// locally - remote hosts are assumed to have an identical checkout
+    /// layout, matching how `join-tailnet.sh` assumes a mirrored workspace).
+    binary: String,
+    /// Remote `MP_SPDZ_DIR` (`BENCH_REMOTE_MP_SPDZ_DIR`; defaults to
+    /// whatever this run would use locally).
+    mp_spdz_dir: String,
+    /// Remote `libveilid_ipspoof` path for `LD_PRELOAD`
+    /// (`BENCH_REMOTE_IPSPOOF`; defaults to the same path resolved locally
+    /// for the playground's own `--ipspoof`).
+    ipspoof: String,
+    /// Devnet host's Tailscale IP, translated from the fake `1.2.3.X`
+    /// addresses by libipspoof on the remote end (`IPSPOOF_TARGET_IP`; see
+    /// `join-tailnet.sh`).
+    devnet_host_ip: String,
+}
+
+impl RemoteConfig {
+    /// Returns `Ok(None)` when `BENCH_REMOTE_HOSTS` is unset/empty (the
+    /// common, local-only case). Fails fast with a clear message if remotes
+    /// are configured but `BENCH_DEVNET_HOST_IP` is missing, or if any host
+    /// range is malformed.
+    fn from_env() -> anyhow::Result<Option<Self>> {
+        let spec = match std::env::var("BENCH_REMOTE_HOSTS") {
+            Ok(s) if !s.trim().is_empty() => s,
+            _ => return Ok(None),
+        };
+        let hosts = parse_remote_hosts(&spec)?;
+
+        let devnet_host_ip = std::env::var("BENCH_DEVNET_HOST_IP").map_err(|_| {
+            anyhow::anyhow!(
+                "BENCH_REMOTE_HOSTS is set but BENCH_DEVNET_HOST_IP is missing - remote \
+                 participants need the devnet host's Tailscale IP for IPSPOOF_TARGET_IP \
+                 (see market/join-tailnet.sh)"
+            )
+        })?;
+
+        let binary = match std::env::var("BENCH_REMOTE_BINARY") {
+            Ok(v) => v,
+            Err(_) => find_headless_binary()?.display().to_string(),
+        };
+        let mp_spdz_dir = std::env::var("BENCH_REMOTE_MP_SPDZ_DIR")
+            .or_else(|_| std::env::var(config::MP_SPDZ_DIR_ENV))
+            .unwrap_or_else(|_| config::DEFAULT_MP_SPDZ_DIR.to_string());
+        let ipspoof = std::env::var("BENCH_REMOTE_IPSPOOF")
+            .unwrap_or_else(|_| playground_ipspoof_path().display().to_string());
+
+        Ok(Some(Self {
+            hosts,
+            binary,
+            mp_spdz_dir,
+            ipspoof,
+            devnet_host_ip,
+        }))
+    }
+
+    fn resolve(&self, offset: u16) -> Option<&RemoteHostRange> {
+        resolve_remote_host(offset, &self.hosts)
+    }
+}
+
+/// Builds the argv for the `ssh` invocation used to spawn a remote
+/// participant: `ssh -o BatchMode=yes user@host env VAR=... <binary>
+/// --offset N`. Broken out as a pure function with fixed, documented env
+/// ordering so it's unit-testable without actually spawning `ssh`.
+fn build_ssh_argv(
+    offset: u16,
+    hop_count: usize,
+    protocol_binary: &str,
+    host: &RemoteHostRange,
+    remote_cfg: &RemoteConfig,
+) -> Vec<String> {
+    vec![
+        "-o".to_string(),
+        "BatchMode=yes".to_string(),
+        host.user_host.clone(),
+        "env".to_string(),
+        format!("VEILID_NODE_OFFSET={offset}"),
+        format!("MPC_PROTOCOL={protocol_binary}"),
+        format!("MPC_ROUTE_HOP_COUNT={hop_count}"),
+        format!("MP_SPDZ_DIR={}", remote_cfg.mp_spdz_dir),
+        format!("LD_PRELOAD={}", remote_cfg.ipspoof),
+        format!("IPSPOOF_TARGET_IP={}", remote_cfg.devnet_host_ip),
+        remote_cfg.binary.clone(),
+        "--offset".to_string(),
+        offset.to_string(),
+    ]
 }
 
 // ── Helpers: bid retry ────────────────────────────────────────────────
@@ -596,10 +933,15 @@ fn read_vm_hwm_mb(pid: u32) -> Option<f64> {
     None
 }
 
-/// Max `VmHWM` across all of the trial's `market-headless` children.
+/// Max `VmHWM` across all of the trial's *local* `market-headless` children.
+/// Remote participants (spawned over SSH; see `BENCH_REMOTE_HOSTS`) have no
+/// local `/proc/<pid>/status` to read - the child PID we hold is `ssh`'s, not
+/// the remote process's - so they're skipped here entirely; an all-remote
+/// trial simply leaves this CSV cell empty.
 fn max_rss_mb(participants: &[HeadlessParticipant]) -> Option<f64> {
     participants
         .iter()
+        .filter(|p| !p.is_remote)
         .filter_map(|p| p.child.id().and_then(read_vm_hwm_mb))
         .fold(None, |acc: Option<f64>, v| {
             Some(acc.map_or(v, |a| a.max(v)))
@@ -896,8 +1238,8 @@ impl TrialRow {
             num_parties,
             iteration,
             hop_count: meta.hop_count,
-            warm_devnet: false,
-            warmup_mode: "fixed".to_string(),
+            warm_devnet: cfg.devnet_mode == DevnetMode::Warm,
+            warmup_mode: cfg.warmup.mode.as_str().to_string(),
             auction_duration_secs: cfg.auction_duration_secs,
             success: false,
             failure_reason: None,
@@ -1051,6 +1393,7 @@ fn load_completed_iterations(
 async fn main() -> anyhow::Result<()> {
     let cfg = BenchConfig::from_env();
     let mpc_protocol = std::env::var("BENCH_MPC_PROTOCOL").unwrap_or_else(|_| "mascot".into());
+    let remote_cfg = RemoteConfig::from_env()?;
 
     let meta = RunMeta {
         machine: short_hostname(),
@@ -1061,13 +1404,14 @@ async fn main() -> anyhow::Result<()> {
 
     eprintln!("[bench] Veilid MPC Auction Benchmark");
     eprintln!(
-        "[bench] party_counts={:?}, devnet_sizes={:?}, iters={}, protocol={}, hop_count={}, warmup={}s, auction_duration={}s, out={}",
+        "[bench] party_counts={:?}, devnet_sizes={:?}, iters={}, protocol={}, hop_count={}, devnet_mode={:?}, warmup_mode={}, auction_duration={}s, out={}",
         cfg.party_counts,
         cfg.devnet_sizes,
         cfg.iters,
         mpc_protocol,
         meta.hop_count,
-        cfg.warmup_secs,
+        cfg.devnet_mode,
+        cfg.warmup.mode.as_str(),
         cfg.auction_duration_secs,
         cfg.out_path.display()
     );
@@ -1075,6 +1419,14 @@ async fn main() -> anyhow::Result<()> {
         "[bench] machine={} git_commit={} veilid_commit={}",
         meta.machine, meta.git_commit, meta.veilid_commit
     );
+    if let Some(ref rc) = remote_cfg {
+        eprintln!(
+            "[bench] Remote hosts configured: {} range(s), devnet_host_ip={}, remote_binary={}",
+            rc.hosts.len(),
+            rc.devnet_host_ip,
+            rc.binary
+        );
+    }
 
     // Load already-completed iterations so we can resume
     let completed = load_completed_iterations(&cfg.out_path, &mpc_protocol);
@@ -1086,8 +1438,11 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    // Track playground child process so we can kill/restart it
+    // Track playground child process so we can kill/restart it, plus the
+    // size it's currently running so BENCH_DEVNET_MODE=warm can tell whether
+    // a restart is actually needed.
     let mut playground_child: Option<std::process::Child> = None;
+    let mut running_devnet_size: Option<u32> = None;
 
     for &devnet_size in &cfg.devnet_sizes {
         for &parties in &cfg.party_counts {
@@ -1102,13 +1457,21 @@ async fn main() -> anyhow::Result<()> {
                     continue;
                 }
 
-                // Restart devnet before every iteration for clean routing state
-                if !cfg.skip_devnet_restart {
+                // Cold mode restarts before every iteration for clean routing
+                // state; warm mode only restarts when devnet_size changes,
+                // reusing the already-converged devnet across the rest of
+                // the (protocol, party count, iteration) grid for that size.
+                let needs_restart = !cfg.skip_devnet_restart
+                    && (cfg.devnet_mode == DevnetMode::Cold
+                        || running_devnet_size != Some(devnet_size));
+                if needs_restart {
                     if let Some(ref mut child) = playground_child {
                         let _ = child.kill();
                         let _ = child.wait();
                     }
-                    playground_child = Some(playground_restart(devnet_size, cfg.warmup_secs)?);
+                    let warmup_secs = cfg.warmup.secs_for(devnet_size);
+                    playground_child = Some(playground_restart(devnet_size, warmup_secs)?);
+                    running_devnet_size = Some(devnet_size);
                 }
 
                 eprintln!(
@@ -1117,9 +1480,16 @@ async fn main() -> anyhow::Result<()> {
                     cfg.iters
                 );
 
-                let row =
-                    run_auction_iteration(&cfg, devnet_size, parties, iter, &mpc_protocol, &meta)
-                        .await;
+                let row = run_auction_iteration(
+                    &cfg,
+                    devnet_size,
+                    parties,
+                    iter,
+                    &mpc_protocol,
+                    &meta,
+                    remote_cfg.as_ref(),
+                )
+                .await;
 
                 if row.success {
                     eprintln!(
@@ -1226,12 +1596,16 @@ async fn run_auction_iteration(
     iter: usize,
     mpc_protocol: &str,
     meta: &RunMeta,
+    remote: Option<&RemoteConfig>,
 ) -> TrialRow {
     let mut row = TrialRow::new(meta, cfg, devnet_nodes, parties, iter, mpc_protocol);
     let deadlines = PhaseDeadlines::from_env();
     let protocol_binary = protocol_binary_name(mpc_protocol);
 
-    // Kill orphaned MPC processes from previous iterations
+    // Kill orphaned MPC/market-headless processes from previous iterations.
+    // Local-only by design: remote participants (BENCH_REMOTE_HOSTS) are
+    // torn down individually via HeadlessParticipant::Drop killing their ssh
+    // child, not by pattern-matching process names on a remote host.
     let _ = Command::new("pkill")
         .args(["-9", "-f", "mascot-party.x"])
         .status();
@@ -1264,6 +1638,7 @@ async fn run_auction_iteration(
                 offset,
                 meta.hop_count,
                 &protocol_binary,
+                remote,
             ));
         }
         let spawn_results = futures::future::join_all(spawn_futs).await;
@@ -1406,7 +1781,13 @@ mod tests {
             auction_duration_secs: 15,
             out_path: PathBuf::from("/tmp/unused.csv"),
             skip_devnet_restart: true,
-            warmup_secs: 0,
+            devnet_mode: DevnetMode::Cold,
+            warmup: WarmupConfig {
+                mode: WarmupMode::Fixed,
+                fixed_secs: 0,
+                base_secs: 10,
+                per_node_ms: 500,
+            },
         }
     }
 
@@ -1518,5 +1899,212 @@ mod tests {
         assert!(done.contains(&(20, 3, 2)), "success should be skipped");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── Warm devnet / scaled warmup ──────────────────────────────────
+
+    #[test]
+    fn warmup_config_scaled_formula_grows_with_devnet_size() {
+        let cfg = WarmupConfig {
+            mode: WarmupMode::Scaled,
+            fixed_secs: 999, // must be ignored in Scaled mode
+            base_secs: 10,
+            per_node_ms: 500,
+        };
+        assert_eq!(cfg.secs_for(0), 10);
+        assert_eq!(cfg.secs_for(20), 10 + 10); // 10 + 500ms*20/1000 = 20
+        assert_eq!(cfg.secs_for(60), 10 + 30); // 10 + 500ms*60/1000 = 40
+    }
+
+    #[test]
+    fn warmup_config_fixed_mode_ignores_devnet_size() {
+        let cfg = WarmupConfig {
+            mode: WarmupMode::Fixed,
+            fixed_secs: 42,
+            base_secs: 10,
+            per_node_ms: 500,
+        };
+        assert_eq!(cfg.secs_for(0), 42);
+        assert_eq!(cfg.secs_for(60), 42);
+    }
+
+    #[test]
+    fn trial_row_reflects_warm_devnet_and_warmup_mode_from_cfg() {
+        let mut cfg = sample_cfg();
+        cfg.devnet_mode = DevnetMode::Warm;
+        cfg.warmup.mode = WarmupMode::Scaled;
+
+        let row = TrialRow::new(&sample_meta(), &cfg, 20, 3, 0, "mascot");
+        let line = row.to_csv_line();
+        let cols: Vec<&str> = line.split(',').collect();
+        assert_eq!(cols[9], "true"); // warm_devnet
+        assert_eq!(cols[10], "scaled"); // warmup_mode
+
+        // Default (cold/fixed) sample_cfg produces the original defaults.
+        let default_row = TrialRow::new(&sample_meta(), &sample_cfg(), 20, 3, 0, "mascot");
+        let default_line = default_row.to_csv_line();
+        let default_cols: Vec<&str> = default_line.split(',').collect();
+        assert_eq!(default_cols[9], "false");
+        assert_eq!(default_cols[10], "fixed");
+    }
+
+    // ── Multi-host (SSH remote participants) ─────────────────────────
+
+    /// Serializes tests that mutate remote-hosts env vars (BENCH_REMOTE_*,
+    /// BENCH_DEVNET_HOST_IP) - these keys are only touched here.
+    static REMOTE_ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn clear_remote_env() {
+        std::env::remove_var("BENCH_REMOTE_HOSTS");
+        std::env::remove_var("BENCH_DEVNET_HOST_IP");
+        std::env::remove_var("BENCH_REMOTE_BINARY");
+        std::env::remove_var("BENCH_REMOTE_MP_SPDZ_DIR");
+        std::env::remove_var("BENCH_REMOTE_IPSPOOF");
+    }
+
+    #[test]
+    fn remote_host_range_contains_is_inclusive_at_boundaries() {
+        let range = RemoteHostRange {
+            user_host: "broadcom@100.64.0.2".to_string(),
+            first_offset: 26,
+            last_offset: 30,
+        };
+        assert!(!range.contains(25));
+        assert!(range.contains(26));
+        assert!(range.contains(28));
+        assert!(range.contains(30));
+        assert!(!range.contains(31));
+    }
+
+    #[test]
+    fn resolve_remote_host_maps_offset_to_correct_range() {
+        let hosts = vec![
+            RemoteHostRange {
+                user_host: "broadcom@100.64.0.2".to_string(),
+                first_offset: 20,
+                last_offset: 25,
+            },
+            RemoteHostRange {
+                user_host: "broadcom@100.64.0.3".to_string(),
+                first_offset: 26,
+                last_offset: 30,
+            },
+        ];
+        assert_eq!(
+            resolve_remote_host(22, &hosts).map(|h| h.user_host.as_str()),
+            Some("broadcom@100.64.0.2")
+        );
+        assert_eq!(
+            resolve_remote_host(28, &hosts).map(|h| h.user_host.as_str()),
+            Some("broadcom@100.64.0.3")
+        );
+        assert_eq!(resolve_remote_host(19, &hosts), None);
+        assert_eq!(resolve_remote_host(31, &hosts), None);
+    }
+
+    #[test]
+    fn parse_remote_hosts_parses_multiple_entries() {
+        let hosts =
+            parse_remote_hosts("broadcom@100.64.0.2:26-30,broadcom@100.64.0.3:31-35").unwrap();
+        assert_eq!(hosts.len(), 2);
+        assert_eq!(hosts[0].user_host, "broadcom@100.64.0.2");
+        assert_eq!(hosts[0].first_offset, 26);
+        assert_eq!(hosts[0].last_offset, 30);
+        assert_eq!(hosts[1].user_host, "broadcom@100.64.0.3");
+        assert_eq!(hosts[1].first_offset, 31);
+        assert_eq!(hosts[1].last_offset, 35);
+    }
+
+    #[test]
+    fn parse_remote_hosts_rejects_malformed_entries() {
+        assert!(parse_remote_hosts("broadcom@100.64.0.2").is_err()); // no range
+        assert!(parse_remote_hosts("broadcom@100.64.0.2:26").is_err()); // no dash
+        assert!(parse_remote_hosts("broadcom@100.64.0.2:x-30").is_err()); // bad number
+        assert!(parse_remote_hosts("broadcom@100.64.0.2:30-26").is_err()); // first > last
+    }
+
+    #[test]
+    fn build_ssh_argv_has_deterministic_env_ordering() {
+        let host = RemoteHostRange {
+            user_host: "broadcom@100.64.0.2".to_string(),
+            first_offset: 26,
+            last_offset: 30,
+        };
+        let remote_cfg = RemoteConfig {
+            hosts: vec![host.clone()],
+            binary: "/home/broadcom/Repos/dissertationapp/market/target/release/market-headless"
+                .to_string(),
+            mp_spdz_dir: "/home/broadcom/Repos/MP-SPDZ".to_string(),
+            ipspoof: "/home/broadcom/Repos/veilid/target/release/libveilid_ipspoof.so".to_string(),
+            devnet_host_ip: "100.64.0.1".to_string(),
+        };
+
+        let argv = build_ssh_argv(26, 2, "mascot-party.x", &host, &remote_cfg);
+
+        assert_eq!(
+            argv,
+            vec![
+                "-o".to_string(),
+                "BatchMode=yes".to_string(),
+                "broadcom@100.64.0.2".to_string(),
+                "env".to_string(),
+                "VEILID_NODE_OFFSET=26".to_string(),
+                "MPC_PROTOCOL=mascot-party.x".to_string(),
+                "MPC_ROUTE_HOP_COUNT=2".to_string(),
+                "MP_SPDZ_DIR=/home/broadcom/Repos/MP-SPDZ".to_string(),
+                "LD_PRELOAD=/home/broadcom/Repos/veilid/target/release/libveilid_ipspoof.so"
+                    .to_string(),
+                "IPSPOOF_TARGET_IP=100.64.0.1".to_string(),
+                "/home/broadcom/Repos/dissertationapp/market/target/release/market-headless"
+                    .to_string(),
+                "--offset".to_string(),
+                "26".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn remote_config_from_env_returns_none_without_hosts() {
+        let _guard = REMOTE_ENV_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        clear_remote_env();
+
+        let result = RemoteConfig::from_env().unwrap();
+        assert!(result.is_none());
+
+        clear_remote_env();
+    }
+
+    #[test]
+    fn remote_config_from_env_requires_devnet_host_ip() {
+        let _guard = REMOTE_ENV_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        clear_remote_env();
+        std::env::set_var("BENCH_REMOTE_HOSTS", "broadcom@100.64.0.2:26-30");
+
+        // Missing BENCH_DEVNET_HOST_IP -> fail fast with a clear error.
+        let err = RemoteConfig::from_env().unwrap_err();
+        assert!(
+            err.to_string().contains("BENCH_DEVNET_HOST_IP"),
+            "error should mention the missing var: {err}"
+        );
+
+        // Providing it (plus explicit overrides so we don't depend on the
+        // local market-headless binary being built) succeeds.
+        std::env::set_var("BENCH_DEVNET_HOST_IP", "100.64.0.1");
+        std::env::set_var("BENCH_REMOTE_BINARY", "/remote/market-headless");
+        std::env::set_var("BENCH_REMOTE_MP_SPDZ_DIR", "/remote/MP-SPDZ");
+        std::env::set_var("BENCH_REMOTE_IPSPOOF", "/remote/libveilid_ipspoof.so");
+
+        let remote = RemoteConfig::from_env().unwrap().expect("should be Some");
+        assert_eq!(remote.devnet_host_ip, "100.64.0.1");
+        assert_eq!(remote.binary, "/remote/market-headless");
+        assert_eq!(remote.mp_spdz_dir, "/remote/MP-SPDZ");
+        assert_eq!(remote.ipspoof, "/remote/libveilid_ipspoof.so");
+        assert_eq!(remote.hosts.len(), 1);
+
+        clear_remote_env();
     }
 }
