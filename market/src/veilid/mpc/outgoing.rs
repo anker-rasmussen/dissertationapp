@@ -1,5 +1,6 @@
 //! Outgoing MPC tunnel operations: route management and data sending.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
@@ -81,10 +82,12 @@ impl MpcTunnelProxy {
         let (mut rd, wr) = socket.into_split();
         let session_key = (target_pid, stream_id);
 
-        // Register write half so reverse data (Veilid → local MP-SPDZ) works
+        // Register a writer task so reverse data (Veilid → local MP-SPDZ) is
+        // applied without blocking the global sessions lock.
         {
+            let sender = self.spawn_session_writer(session_key, wr);
             let mut sessions = self.inner.sessions.lock().await;
-            sessions.insert(session_key, wr);
+            sessions.insert(session_key, sender);
         }
 
         // Send Open via app_call (confirmed delivery).
@@ -94,29 +97,46 @@ impl MpcTunnelProxy {
         };
         let data = self.sign_mpc_message(&open_msg)?;
         let label = format!("Open to Party {target_pid} stream {stream_id}");
-        if let Err(e) = self.send_reliable(target_pid, &data, &label).await {
+        // Tracks whether an Open has been ACKed yet (by the initial send below
+        // or by the background re-sender), so the re-sender can stop as soon
+        // as delivery is confirmed instead of blindly resending 12 times.
+        let open_acked = Arc::new(AtomicBool::new(false));
+        if let Err(e) = self.send_reliable(target_pid, data.clone(), &label).await {
             warn!(
                 "Initial Open send to Party {} stream {} failed: {} - re-sender will retry",
                 target_pid, stream_id, e
             );
+        } else {
+            open_acked.store(true, Ordering::Relaxed);
         }
         info!("Open sent to Party {} stream {}", target_pid, stream_id);
 
-        // Spawn background re-sender: re-send Open every 5s to handle lost messages.
+        // Spawn background re-sender: re-send Open every 5s to handle lost
+        // messages, stopping as soon as any send (initial or re-send) is ACKed.
         {
             let proxy = self.clone();
-            let data = data.clone();
             let cancel = self.inner.cancel_token.clone();
+            let acked = Arc::clone(&open_acked);
             tokio::spawn(async move {
                 for _ in 0..12 {
+                    if acked.load(Ordering::Relaxed) || cancel.is_cancelled() {
+                        break;
+                    }
                     tokio::time::sleep(std::time::Duration::from_secs(
                         crate::config::MPC_OPEN_RESEND_INTERVAL_SECS,
                     ))
                     .await;
-                    if cancel.is_cancelled() {
+                    if acked.load(Ordering::Relaxed) || cancel.is_cancelled() {
                         break;
                     }
-                    let _ = proxy.send_reliable(target_pid, &data, "Open re-send").await;
+                    if proxy
+                        .send_reliable(target_pid, data.clone(), "Open re-send")
+                        .await
+                        .is_ok()
+                    {
+                        acked.store(true, Ordering::Relaxed);
+                        break;
+                    }
                 }
             });
         }
@@ -167,7 +187,7 @@ impl MpcTunnelProxy {
             let cancel_on_fail = cancel.clone();
             tokio::spawn(async move {
                 if proxy
-                    .send_reliable(target_pid, &signed_data, &label)
+                    .send_reliable(target_pid, signed_data, &label)
                     .await
                     .is_err()
                 {
@@ -217,7 +237,7 @@ impl MpcTunnelProxy {
             };
             if let Ok(close_data) = self.sign_mpc_message(&close_msg) {
                 let label = format!("Close P{my_pid}→P{target_pid} s{stream_id}");
-                let _ = self.send_reliable(target_pid, &close_data, &label).await;
+                let _ = self.send_reliable(target_pid, close_data, &label).await;
             }
         }
 
@@ -272,7 +292,7 @@ impl MpcTunnelProxy {
 
         for pid in peer_pids {
             let label = format!("RouteUpdate P{}→P{}", self.inner.party_id, pid);
-            let _ = self.send_reliable(pid, &data, &label).await;
+            let _ = self.send_reliable(pid, data.clone(), &label).await;
         }
         info!(
             "Broadcast RouteUpdate to {} peers",

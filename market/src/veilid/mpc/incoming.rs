@@ -1,7 +1,7 @@
 //! Incoming MPC tunnel operations: message processing and connection handling.
 
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 use tracing::{debug, error, info, warn};
@@ -119,7 +119,7 @@ impl MpcTunnelProxy {
                         let label = format!("Ack P{}→P{}", self.inner.party_id, source_party_id);
                         let proxy = self.clone();
                         tokio::spawn(async move {
-                            let _ = proxy.send_reliable(source_party_id, &data, &label).await;
+                            let _ = proxy.send_reliable(source_party_id, data, &label).await;
                         });
                     }
                 }
@@ -248,6 +248,10 @@ impl MpcTunnelProxy {
 
             // Atomic check-and-insert: another concurrent Open may have won the
             // race while we were connecting.  Drop the duplicate connection.
+            //
+            // The writer task is spawned only after we know we've won the
+            // race, inside the same critical section as the check, so the
+            // check-and-insert remains atomic w.r.t. other Open handlers.
             let session_count = {
                 let mut sessions = self.inner.sessions.lock().await;
                 if sessions.contains_key(&session_key) {
@@ -257,7 +261,8 @@ impl MpcTunnelProxy {
                     );
                     return Ok(());
                 }
-                sessions.insert(session_key, wr);
+                let sender = self.spawn_session_writer(session_key, wr);
+                sessions.insert(session_key, sender);
                 sessions.len()
             };
             info!(
@@ -284,29 +289,8 @@ impl MpcTunnelProxy {
                         source_party_id,
                         stream_id
                     );
-                    let mut sessions = self.inner.sessions.lock().await;
-                    if let Some(wr) = sessions.get_mut(&session_key) {
-                        for payload in to_write {
-                            self.inner.bytes_recv.fetch_add(
-                                payload.len() as u64,
-                                std::sync::atomic::Ordering::Relaxed,
-                            );
-                            self.log_traffic(
-                                super::TrafficDir::Recv,
-                                source_party_id,
-                                &payload,
-                                payload.len(),
-                            )
-                            .await;
-                            if let Err(e) = wr.write_all(&payload).await {
-                                error!(
-                                    "Failed to flush buffered data for ({}, {}): {}",
-                                    source_party_id, stream_id, e
-                                );
-                                break;
-                            }
-                        }
-                    }
+                    self.enqueue_ordered_payloads(session_key, source_party_id, to_write)
+                        .await;
                 }
             }
 
@@ -343,7 +327,7 @@ impl MpcTunnelProxy {
                                 let label = format!(
                                     "Close (on error) P{my_pid}→P{target_pid} s{stream_id}"
                                 );
-                                let _ = proxy.send_reliable(target_pid, &close_data, &label).await;
+                                let _ = proxy.send_reliable(target_pid, close_data, &label).await;
                             }
                             break;
                         }
@@ -382,7 +366,7 @@ impl MpcTunnelProxy {
                     let p = proxy.clone();
                     let c = cancel.clone();
                     tokio::spawn(async move {
-                        if p.send_reliable(target_pid, &data, &label).await.is_err() {
+                        if p.send_reliable(target_pid, data, &label).await.is_err() {
                             error!("{label}: delivery failed - cancelling tunnel proxy");
                             c.cancel();
                         }
@@ -450,36 +434,11 @@ impl MpcTunnelProxy {
             return Ok(());
         }
 
-        {
-            let mut sessions = self.inner.sessions.lock().await;
-            if let Some(wr) = sessions.get_mut(&session_key) {
-                for payload in ordered {
-                    debug!(
-                        "Data: writing {} bytes to session ({}, {})",
-                        payload.len(),
-                        source_party_id,
-                        stream_id
-                    );
-                    self.inner
-                        .bytes_recv
-                        .fetch_add(payload.len() as u64, std::sync::atomic::Ordering::Relaxed);
-                    self.log_traffic(
-                        super::TrafficDir::Recv,
-                        source_party_id,
-                        &payload,
-                        payload.len(),
-                    )
-                    .await;
-                    if let Err(e) = wr.write_all(&payload).await {
-                        error!(
-                            "Failed to write to local MP-SPDZ for ({}, {}): {}",
-                            source_party_id, stream_id, e
-                        );
-                        break;
-                    }
-                }
-            }
-        }
+        // Enqueue onto the session's writer channel; the writer task performs
+        // the actual (potentially slow) TCP write, so this call — and the ACK
+        // returned by `process_call` — do not wait on it.
+        self.enqueue_ordered_payloads(session_key, source_party_id, ordered)
+            .await;
         debug!(
             "Data handler ({}, {}) seq {}: reorder {:?}, total {:?}",
             source_party_id,
@@ -500,6 +459,9 @@ impl MpcTunnelProxy {
     /// Returns ACK `[0x01]` on success so the sender knows the data arrived.
     #[tracing::instrument(skip_all)]
     pub async fn process_call(&self, message: Vec<u8>, signer: [u8; 32]) -> MarketResult<Vec<u8>> {
+        self.inner
+            .app_calls_recv
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let call_start = std::time::Instant::now();
         // Peek at message type. Open still needs async spawn (30s+ TCP connect).
         let is_open = {

@@ -12,9 +12,10 @@ use bincode::Options;
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use tokio::sync::{Mutex, Notify};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{mpsc, Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 use veilid_core::{PublicKey, RouteId, Target, VeilidAPI};
@@ -146,6 +147,11 @@ const MAX_SEND_RETRIES: u32 = 10;
 /// Number of concurrent `app_call` sends allowed per stream direction.
 pub(super) const SEND_PIPELINE_DEPTH: u32 = 8;
 
+/// Capacity of each per-session writer task's mpsc channel.  Bounded so a
+/// stalled local TCP write applies backpressure to that session only,
+/// instead of blocking the global `sessions` lock for every stream.
+pub(super) const SESSION_WRITER_CHANNEL_CAP: usize = 256;
+
 pub(super) struct MpcTunnelProxyInner {
     pub(super) api: VeilidAPI,
     pub(super) party_id: usize,
@@ -161,7 +167,12 @@ pub(super) struct MpcTunnelProxyInner {
     pub(super) signing_key: SigningKey,
     pub(super) base_port: u16,
     /// Active sessions keyed by (party_id, stream_id).
-    pub(super) sessions: Mutex<HashMap<SessionKey, tokio::net::tcp::OwnedWriteHalf>>,
+    ///
+    /// Each entry is the sending half of a bounded channel drained by a
+    /// dedicated writer task that owns the `OwnedWriteHalf` and performs the
+    /// blocking `write_all`.  This keeps a slow/stalled local TCP write from
+    /// holding the global `sessions` lock and starving every other stream.
+    pub(super) sessions: Mutex<HashMap<SessionKey, mpsc::Sender<Vec<u8>>>>,
     /// Buffer for data received before Open message (race condition).
     pub(super) pending_data: Mutex<HashMap<SessionKey, Vec<(u64, Vec<u8>)>>>,
     /// Per-stream send sequence counters: (target_party, stream_id) → next seq.
@@ -192,6 +203,10 @@ pub(super) struct MpcTunnelProxyInner {
     pub(super) bytes_recv: AtomicU64,
     /// Ring buffer of recent traffic entries for UI hex display.
     pub(super) traffic_log: Mutex<std::collections::VecDeque<TrafficEntry>>,
+    /// Count of `app_call`s successfully sent (delivered, ACKed) via `send_reliable`.
+    pub(super) app_calls_sent: AtomicU64,
+    /// Count of `app_call`s received (top of `process_call`, before dispatch).
+    pub(super) app_calls_recv: AtomicU64,
 }
 
 /// Configuration for constructing an [`MpcTunnelProxy`].
@@ -261,6 +276,8 @@ impl MpcTunnelProxy {
                 bytes_sent: AtomicU64::new(0),
                 bytes_recv: AtomicU64::new(0),
                 traffic_log: Mutex::new(std::collections::VecDeque::with_capacity(TRAFFIC_LOG_CAP)),
+                app_calls_sent: AtomicU64::new(0),
+                app_calls_recv: AtomicU64::new(0),
             }),
         }
     }
@@ -347,7 +364,7 @@ impl MpcTunnelProxy {
             if let Ok(data) = self.sign_mpc_message(&ping) {
                 for &pid in &missing {
                     let label = format!("Ping P{my_pid}→P{pid}");
-                    let _ = self.send_reliable(pid, &data, &label).await;
+                    let _ = self.send_reliable(pid, data.clone(), &label).await;
                 }
             }
 
@@ -439,7 +456,7 @@ impl MpcTunnelProxy {
         if let Ok(data) = self.sign_mpc_message(&msg) {
             for &pid in &peers {
                 let label = format!("SynAckComplete P{my_pid}→P{pid}");
-                let _ = self.send_reliable(pid, &data, &label).await;
+                let _ = self.send_reliable(pid, data.clone(), &label).await;
             }
         }
 
@@ -574,19 +591,119 @@ impl MpcTunnelProxy {
         )
     }
 
+    /// Get cumulative (`app_calls_sent`, `app_calls_recv`) for this tunnel proxy.
+    pub fn app_call_counts(&self) -> (u64, u64) {
+        (
+            self.inner
+                .app_calls_sent
+                .load(std::sync::atomic::Ordering::Relaxed),
+            self.inner
+                .app_calls_recv
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// Spawn a per-session writer task that owns `wr` and drains a bounded
+    /// mpsc channel, performing the (potentially slow/blocking) `write_all`
+    /// outside of the global `sessions` lock.  Returns the sending half to
+    /// be stored in `sessions`.
+    ///
+    /// On a TCP write error the task logs and exits.  Dropping the returned
+    /// sender (e.g. when a session is removed from `sessions` on Close or
+    /// cleanup) closes the channel; the task drains whatever is already
+    /// queued and then exits once `recv()` returns `None`.
+    #[allow(clippy::unused_self)] // method on MpcTunnelProxy for call-site symmetry with other session helpers
+    pub(super) fn spawn_session_writer(
+        &self,
+        session_key: SessionKey,
+        mut wr: tokio::net::tcp::OwnedWriteHalf,
+    ) -> mpsc::Sender<Vec<u8>> {
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(SESSION_WRITER_CHANNEL_CAP);
+        tokio::spawn(async move {
+            while let Some(payload) = rx.recv().await {
+                if let Err(e) = wr.write_all(&payload).await {
+                    error!(
+                        "Session writer ({}, {}): TCP write error: {} - stopping",
+                        session_key.0, session_key.1, e
+                    );
+                    break;
+                }
+            }
+            debug!(
+                "Session writer ({}, {}) exiting (channel closed)",
+                session_key.0, session_key.1
+            );
+        });
+        tx
+    }
+
+    /// Enqueue reorder-ready payloads onto the session's writer channel.
+    ///
+    /// `bytes_recv` accounting and the traffic log are updated here, at
+    /// enqueue time, so the semantics match the previous synchronous-write
+    /// behaviour.  The actual TCP write happens asynchronously in the
+    /// per-session writer task, so this never blocks on a slow/stalled
+    /// local TCP write — only the sending session's channel can apply
+    /// backpressure, not the global `sessions` lock.
+    pub(super) async fn enqueue_ordered_payloads(
+        &self,
+        session_key: SessionKey,
+        source_party_id: usize,
+        payloads: Vec<Vec<u8>>,
+    ) {
+        if payloads.is_empty() {
+            return;
+        }
+        let sender = {
+            let sessions = self.inner.sessions.lock().await;
+            sessions.get(&session_key).cloned()
+        };
+        let Some(sender) = sender else {
+            warn!(
+                "Enqueue: no writer for session ({}, {}), dropping {} payload(s)",
+                session_key.0,
+                session_key.1,
+                payloads.len()
+            );
+            return;
+        };
+        for payload in payloads {
+            self.inner
+                .bytes_recv
+                .fetch_add(payload.len() as u64, Ordering::Relaxed);
+            self.log_traffic(TrafficDir::Recv, source_party_id, &payload, payload.len())
+                .await;
+            if sender.send(payload).await.is_err() {
+                warn!(
+                    "Enqueue: session ({}, {}) writer task no longer running, dropping remaining payload(s)",
+                    session_key.0, session_key.1
+                );
+                break;
+            }
+        }
+    }
+
     /// Send data to a peer using `app_call` (request/response) for confirmed
     /// delivery.  Retries with exponential backoff on failure.
     ///
     /// Returns `Ok(())` on confirmed delivery, or `Err(MarketError::Network(…))`
     /// after all retries are exhausted.
+    ///
+    /// Takes ownership of `data` rather than borrowing it.  `app_call`
+    /// consumes its `Vec<u8>` argument unconditionally (even on failure, the
+    /// bytes are not handed back), so retrying requires a live copy of the
+    /// payload until we know no further attempt will be made.  We therefore
+    /// clone for every attempt except the last one we're allowed to make,
+    /// which moves the buffer directly instead of cloning it needlessly.
     pub(super) async fn send_reliable(
         &self,
         target_pid: usize,
-        data: &[u8],
+        data: Vec<u8>,
         label: &str,
     ) -> Result<(), MarketError> {
         let send_start = std::time::Instant::now();
         let mut backoff_ms = 50u64;
+        let mut data = Some(data);
         for attempt in 0u32..MAX_SEND_RETRIES {
             let ctx = match self.inner.api.routing_context() {
                 Ok(c) => c,
@@ -604,10 +721,21 @@ impl MpcTunnelProxy {
                 continue;
             };
 
-            match ctx.app_call(Target::RouteId(route), data.to_vec()).await {
+            // Move on the last permitted attempt (no further retry will be
+            // made regardless of outcome); clone otherwise so `data` survives
+            // for a possible retry.
+            let is_last_attempt = attempt + 1 == MAX_SEND_RETRIES;
+            let payload = if is_last_attempt {
+                data.take().unwrap_or_default()
+            } else {
+                data.clone().unwrap_or_default()
+            };
+
+            match ctx.app_call(Target::RouteId(route), payload).await {
                 Ok(reply) => {
                     // ACK = [0x01], NACK = [0x00] (tunnel not ready)
                     if reply.first() == Some(&0x01) {
+                        self.inner.app_calls_sent.fetch_add(1, Ordering::Relaxed);
                         debug!(
                             "{label}: delivered in {:?} ({attempt} retries)",
                             send_start.elapsed()
@@ -671,29 +799,29 @@ impl MpcTunnelProxy {
                 buf.buffer.insert(seq, payload);
 
                 // Gap detection: if too many messages are buffered, the missing
-                // ones were likely lost (dead route). Skip ahead.
+                // ones were likely lost (dead route).  Skipping ahead would
+                // silently corrupt the MP-SPDZ byte stream, so instead fail
+                // loudly and cancel the tunnel — the sender side already
+                // cancels after MAX_SEND_RETRIES failed retries, so the
+                // receiver must not paper over a permanent gap either.
                 if buf.buffer.len() > MAX_REORDER_BUFFER_GAP {
                     // len() > 0 verified above
-                    let Some(&first_buffered) = buf.buffer.keys().next() else {
-                        return vec![];
-                    };
-                    warn!(
-                        "Reorder: gap detected for ({}, {}): {} buffered msgs, \
-                         expected seq {} but lowest buffered is {}. \
-                         Skipping ahead (lost messages from dead route).",
+                    let first_buffered = buf.buffer.keys().next().copied();
+                    error!(
+                        "Reorder: unrecoverable gap for session ({}, {}): {} buffered msgs, \
+                         expected seq {} but lowest buffered is {:?}. Missing seq range \
+                         [{}, {:?}). Cancelling tunnel proxy to avoid corrupting the \
+                         MP-SPDZ byte stream.",
                         session_key.0,
                         session_key.1,
                         buf.buffer.len(),
                         buf.next_seq,
                         first_buffered,
+                        buf.next_seq,
+                        first_buffered,
                     );
-                    buf.next_seq = first_buffered;
-                    let mut result = Vec::new();
-                    while let Some(p) = buf.buffer.remove(&buf.next_seq) {
-                        result.push(p);
-                        buf.next_seq += 1;
-                    }
-                    result
+                    self.inner.cancel_token.cancel();
+                    Vec::new()
                 } else {
                     vec![]
                 }
