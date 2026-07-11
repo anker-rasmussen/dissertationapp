@@ -18,6 +18,11 @@
 #   BENCH_ITERS      — iterations per configuration   (default: 5)
 #   MP_SPDZ_DIR      — path to MP-SPDZ checkout       (default: ../../MP-SPDZ)
 #   BENCH_OUT        — output CSV file                 (default: bench-results/direct_mpc.csv)
+#   NETEM_DELAY_MS   — network emulation delay tag recorded in each CSV row
+#                      (default: 0). This script does not itself configure
+#                      netem/tc — it only records whatever value the caller
+#                      sets, so that runs collected under an externally
+#                      applied netem delay are labelled correctly.
 
 set -euo pipefail
 
@@ -33,6 +38,11 @@ BENCH_MAX_PARTIES_SHAMIR="${BENCH_MAX_PARTIES_SHAMIR:-20}"
 BENCH_ITERS="${BENCH_ITERS:-5}"
 MP_SPDZ_DIR="${MP_SPDZ_DIR:-../../MP-SPDZ}"
 BENCH_OUT="${BENCH_OUT:-bench-results/direct_mpc.csv}"
+NETEM_DELAY_MS="${NETEM_DELAY_MS:-0}"
+
+# Machine + git commit metadata recorded in every CSV row (CSV v2 schema).
+BENCH_MACHINE="$(hostname -s 2>/dev/null || hostname)"
+BENCH_GIT_COMMIT="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 
 # Base port for the first iteration; each subsequent iteration adds 100.
 # Ports used per iteration: base_port .. base_port + N - 1.
@@ -138,7 +148,7 @@ parse_mpc_stats() {
 # ---------------------------------------------------------------------------
 mkdir -p "$(dirname "$BENCH_OUT")"
 
-CSV_HEADER="timestamp,protocol,num_parties,iteration,wall_clock_secs,mpc_time_secs,data_sent_mb,rounds,global_data_mb"
+CSV_HEADER="timestamp,machine,git_commit,protocol,num_parties,iteration,netem_delay_ms,wall_clock_secs,mpc_time_secs,data_sent_mb,rounds,global_data_mb"
 if [[ ! -f "$BENCH_OUT" || ! -s "$BENCH_OUT" ]]; then
     printf '%s\n' "$CSV_HEADER" >"$BENCH_OUT"
 fi
@@ -374,7 +384,7 @@ for protocol in $BENCH_PROTOCOLS; do
             # Append CSV row
             # ----------------------------------------------------------------
             timestamp="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
-            printf '%s\n' "${timestamp},${protocol},${n},${iter},${wall_secs},${mpc_time},${data_mb},${rounds},${global_mb}" \
+            printf '%s\n' "${timestamp},${BENCH_MACHINE},${BENCH_GIT_COMMIT},${protocol},${n},${iter},${NETEM_DELAY_MS},${wall_secs},${mpc_time},${data_mb},${rounds},${global_mb}" \
                 >>"$BENCH_OUT"
 
             log_progress "${label} Done — wall=${wall_secs}s mpc=${mpc_time}s data=${data_mb}MB rounds=${rounds} global=${global_mb}MB"
