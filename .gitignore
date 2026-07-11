@@ -20,8 +20,9 @@ N-PARTY-AUCTION.md
 market/e2e-logs/
 market/scripts/integration-logs/
 
-# Benchmark results (generated data)
-market/bench-results/
+# Benchmark results are version-controlled (raw data provenance for publication).
+# Only transient per-run scratch output is ignored:
+market/bench-results/*.tmp
 
 # RustRover
 #  JetBrains specific template is maintained in a separate JetBrains.gitignore that can
