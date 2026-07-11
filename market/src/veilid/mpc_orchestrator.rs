@@ -351,7 +351,8 @@ impl MpcOrchestrator {
     /// Steps: validate party count, assign party IDs from `bid_index`, exchange MPC
     /// routes, run readiness barrier, compile MP-SPDZ program, spawn tunnel proxy,
     /// execute `mascot-party.x`, parse output, and (for seller) initiate winner
-    /// verification. Sets `needs_route_refresh` on completion.
+    /// verification. (`needs_route_refresh` is signalled later, from
+    /// `cleanup_route_manager`, once this role is done with the session routes.)
     #[tracing::instrument(skip_all, fields(listing_key = %listing_key, listing_title, session_id))]
     #[allow(clippy::too_many_lines)]
     pub async fn handle_auction_end(
@@ -661,11 +662,12 @@ impl MpcOrchestrator {
         self.set_auction_phase(&bid_index.listing_key, AuctionPhase::MpcExecuting)
             .await;
 
-        // MPC traffic is about to flow through our broadcast route.
-        // Signal the monitor to refresh it afterwards so relay nodes
-        // can't correlate this session with future ones.
-        self.needs_route_refresh
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        // NOTE: the unlinkability route refresh is signalled from
+        // cleanup_route_manager(), NOT here. Setting it before MPC meant the
+        // monitor refreshed the broadcast route as soon as the MPC process
+        // exited — while the challenge/reveal/key-delivery handshake was
+        // still using the session routes — killing them mid-verification and
+        // costing two ~10 s app_call timeouts on every auction.
 
         let listing_key = &bid_index.listing_key;
         let maps = self
@@ -1419,6 +1421,13 @@ impl MpcOrchestrator {
         let mut managers = self.route_managers.lock().await;
         if managers.remove(&key).is_some() {
             info!("Cleaned up route manager for listing {}", listing_key);
+            // This role is finished with the session's MPC routes (loser
+            // post-MPC, seller after key delivery, winner after key receipt):
+            // now it is safe to ask the monitor to refresh the broadcast
+            // route so relay nodes can't correlate this session with future
+            // ones.
+            self.needs_route_refresh
+                .store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
