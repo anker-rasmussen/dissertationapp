@@ -1,7 +1,7 @@
 use ed25519_dalek::SigningKey;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tracing::{debug, info, warn};
 use veilid_core::{
     KeyPair, PrivateSpec, PublicKey, RecordKey, RouteBlob, RouteId, SafetySelection, SafetySpec,
@@ -10,7 +10,7 @@ use veilid_core::{
 
 use super::bid_announcement::{AuctionMessage, MpcRouteEntry};
 use super::dht::{DHTOperations, OwnedDHTRecord};
-use crate::config::{bid_subkeys, now_unix};
+use crate::config::{bid_subkeys, mpc_route_hop_count, now_unix};
 use crate::error::{MarketError, MarketResult};
 
 /// Manages Veilid private route lifecycle for MPC parties.
@@ -34,6 +34,15 @@ pub struct MpcRouteManager {
     received_blobs: Arc<Mutex<HashMap<PublicKey, Vec<u8>>>>,
     /// Maps party pubkey → (num_parties, timestamp) for recency filtering.
     pub(crate) ready_parties: Arc<Mutex<HashMap<PublicKey, (u32, u64)>>>,
+    /// Notifies the coordination loops in `mpc_orchestrator.rs`
+    /// (`collect_party_routes`, `run_readiness_barrier`) immediately when a
+    /// new route announcement or ready signal is recorded, instead of making
+    /// them wait out the full 1s poll tick.  Loops `select!` on this alongside
+    /// a periodic tick that drives the existing rebroadcast/DHT-fallback
+    /// cadence, so a missed notification (an inherent possibility with
+    /// `notify_one` if no one is waiting yet) only costs one extra second,
+    /// never correctness.
+    event_notify: Arc<Notify>,
 }
 
 impl MpcRouteManager {
@@ -48,7 +57,16 @@ impl MpcRouteManager {
             received_routes: Arc::new(Mutex::new(HashMap::new())),
             received_blobs: Arc::new(Mutex::new(HashMap::new())),
             ready_parties: Arc::new(Mutex::new(HashMap::new())),
+            event_notify: Arc::new(Notify::new()),
         }
+    }
+
+    /// Clone the shared notifier fired on new route announcements / ready
+    /// signals.  Callers `select!` on this alongside a periodic tick to
+    /// react immediately without losing the existing tick-driven cadence
+    /// (see `event_notify` field docs).
+    pub fn event_notify(&self) -> Arc<Notify> {
+        self.event_notify.clone()
     }
 
     /// Create a private route for this party
@@ -144,7 +162,7 @@ impl MpcRouteManager {
             .routing_context()?
             .with_safety(SafetySelection::Safe(SafetySpec {
                 preferred_route: None,
-                hop_count: 1,
+                hop_count: mpc_route_hop_count(),
                 stability: Stability::LowLatency,
                 sequencing: Sequencing::PreferOrdered,
             }))?;
@@ -260,6 +278,9 @@ impl MpcRouteManager {
             .lock()
             .await
             .insert(party_pubkey, route_blob.blob);
+
+        // Wake any coordination loop waiting on a new route announcement.
+        self.event_notify.notify_one();
 
         Ok(true)
     }
@@ -445,7 +466,7 @@ impl MpcRouteManager {
             .routing_context()?
             .with_safety(SafetySelection::Safe(SafetySpec {
                 preferred_route: None,
-                hop_count: 1,
+                hop_count: mpc_route_hop_count(),
                 stability: Stability::LowLatency,
                 sequencing: Sequencing::PreferOrdered,
             }))?;
@@ -501,6 +522,12 @@ impl MpcRouteManager {
             map.len() + usize::from(is_new),
         );
         map.insert(party_pubkey, (num_parties, timestamp));
+        drop(map);
+
+        // Wake any coordination loop waiting on a new ready signal.
+        if is_new {
+            self.event_notify.notify_one();
+        }
         is_new
     }
 

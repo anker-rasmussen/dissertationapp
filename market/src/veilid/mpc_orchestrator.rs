@@ -718,6 +718,7 @@ impl MpcOrchestrator {
         // peers have pinged us back.  This ensures routes are alive and
         // delivering messages before starting MP-SPDZ (which has no tolerance
         // for message loss during the initial handshake).
+        let synack_start = std::time::Instant::now();
         tunnel_proxy
             .syn_ack(
                 std::time::Duration::from_secs(config::MPC_SYN_ACK_ROUND_SECS),
@@ -733,6 +734,8 @@ impl MpcOrchestrator {
                 config::MPC_SYN_ACK_ROUND_SECS * u64::from(config::MPC_SYN_ACK_MAX_ROUNDS),
             ))
             .await?;
+        let synack_secs = synack_start.elapsed().as_secs_f64();
+        info!("BENCH: {{\"event\":\"phase\",\"name\":\"synack\",\"secs\":{synack_secs:.2}}}");
 
         let mp_spdz_dir = std::env::var(config::MP_SPDZ_DIR_ENV)
             .unwrap_or_else(|_| config::DEFAULT_MP_SPDZ_DIR.to_string());
@@ -764,7 +767,10 @@ impl MpcOrchestrator {
         let _cleanup_guard = MpcCleanupGuard::new(tunnel_proxy, hosts_file_path.clone());
 
         // Compile MPC program for the specific number of parties
+        let compile_start = std::time::Instant::now();
         compile_mpc_program(&mp_spdz_dir, num_parties).await?;
+        let compile_secs = compile_start.elapsed().as_secs_f64();
+        info!("BENCH: {{\"event\":\"phase\",\"name\":\"compile\",\"secs\":{compile_secs:.2}}}");
 
         // Spawn MP-SPDZ process and feed bid value via stdin.
         // Must match the tunnel proxy's port slot so MASCOT connects to the
@@ -797,6 +803,7 @@ impl MpcOrchestrator {
         let stderr_str = String::from_utf8_lossy(&process_output.stderr);
         let perf = parse_mpc_stderr_metrics(&stderr_str);
         let (bytes_sent, bytes_recv) = tunnel_stats.traffic_bytes();
+        let (app_calls_sent, app_calls_recv) = tunnel_stats.app_call_counts();
         let self_secs = perf.time_secs.map_or(-1.0, |v| v);
         let data_mb = perf.data_sent_mb.map_or(-1.0, |v| v);
         let rounds = perf.rounds.unwrap_or(0);
@@ -805,7 +812,8 @@ impl MpcOrchestrator {
             "BENCH: {{\"event\":\"mpc_complete\",\"party_id\":{party_id},\"mpc_wall_secs\":{mpc_wall_secs:.2},\
              \"mpc_self_secs\":{self_secs:.2},\"data_sent_mb\":{data_mb:.3},\
              \"rounds\":{rounds},\"global_data_mb\":{global_mb:.3},\
-             \"tunnel_bytes_sent\":{bytes_sent},\"tunnel_bytes_recv\":{bytes_recv}}}"
+             \"tunnel_bytes_sent\":{bytes_sent},\"tunnel_bytes_recv\":{bytes_recv},\
+             \"app_calls_sent\":{app_calls_sent},\"app_calls_recv\":{app_calls_recv}}}"
         );
 
         self.process_mpc_result(party_id, &process_output, listing_key, all_parties)
@@ -850,11 +858,21 @@ impl MpcOrchestrator {
             list
         };
 
-        // 2. Do DHT reads without holding the route manager lock.
+        // 2. Do DHT reads concurrently (and without holding the route manager
+        // lock).  Route discovery is the dominant benchmark phase, so
+        // parallelizing the N-1 reads instead of awaiting them sequentially
+        // is a headline latency win.
+        let read_results =
+            futures::future::join_all(to_query.iter().map(|(bidder, bid_key)| async move {
+                let result = MpcRouteManager::read_route_from_dht(&self.dht, bid_key).await;
+                (bidder.clone(), result)
+            }))
+            .await;
+
         let mut discovered: Vec<(PublicKey, Vec<u8>)> = Vec::new();
-        for (bidder, bid_key) in &to_query {
-            match MpcRouteManager::read_route_from_dht(&self.dht, bid_key).await {
-                Ok(Some(blob)) => discovered.push((bidder.clone(), blob)),
+        for (bidder, result) in read_results {
+            match result {
+                Ok(Some(blob)) => discovered.push((bidder, blob)),
                 Ok(None) => {} // Not yet published
                 Err(e) => debug!("DHT route read failed for {}: {}", bidder, e),
             }
@@ -904,6 +922,18 @@ impl MpcOrchestrator {
         let max_wait = std::time::Duration::from_secs(config::MPC_ROUTE_COLLECTION_TIMEOUT_SECS);
         let mut rebroadcast_counter: u8 = 0;
 
+        // Wake immediately when a new route announcement is registered
+        // (see `MpcRouteManager::event_notify` docs), instead of always
+        // waiting out the full poll tick.  The tick is still the sole driver
+        // of the rebroadcast/DHT-fallback cadence below, so a missed
+        // notification only costs one extra second - identical to the old
+        // fixed-sleep behaviour.
+        let notify = route_manager.lock().await.event_notify();
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(
+            config::MPC_BARRIER_POLL_SECS,
+        ));
+        tick.tick().await; // consume the immediate first tick
+
         loop {
             let received = {
                 let mgr = route_manager.lock().await;
@@ -921,6 +951,11 @@ impl MpcOrchestrator {
                 return Err(MarketError::Network(format!(
                     "Incomplete route exchange: got {received}/{expected} routes after {max_wait:?}"
                 )));
+            }
+
+            tokio::select! {
+                () = notify.notified() => continue,
+                _ = tick.tick() => {}
             }
 
             // Periodically re-broadcast our route using the peer routes we
@@ -948,11 +983,6 @@ impl MpcOrchestrator {
                 self.poll_dht_for_peer_routes(route_manager, bidders, bid_record_keys, true)
                     .await;
             }
-
-            tokio::time::sleep(std::time::Duration::from_secs(
-                config::MPC_BARRIER_POLL_SECS,
-            ))
-            .await;
         }
 
         Ok(())
@@ -1090,6 +1120,17 @@ impl MpcOrchestrator {
             std::time::Duration::from_secs(config::MPC_READINESS_BARRIER_TIMEOUT_SECS);
         let mut barrier_tick: u8 = 0;
 
+        // Wake immediately when a new ready signal is registered (see
+        // `MpcRouteManager::event_notify` docs); the periodic tick remains
+        // the sole driver of the rebroadcast cadence below, so a missed
+        // notification only costs one extra second - identical to the old
+        // fixed-sleep behaviour.
+        let notify = route_manager.lock().await.event_notify();
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(
+            config::MPC_BARRIER_POLL_SECS,
+        ));
+        tick.tick().await; // consume the immediate first tick
+
         loop {
             let mgr = route_manager.lock().await;
             let ready = mgr.ready_count().await;
@@ -1130,6 +1171,11 @@ impl MpcOrchestrator {
                 )));
             }
 
+            tokio::select! {
+                () = notify.notified() => continue,
+                _ = tick.tick() => {}
+            }
+
             // Re-broadcast every 3 ticks (~3s). MPC-route sends carry acks
             // that register the responder as ready, giving end-to-end confirmation.
             barrier_tick = barrier_tick.wrapping_add(1);
@@ -1145,11 +1191,6 @@ impl MpcOrchestrator {
                 )
                 .await;
             }
-
-            tokio::time::sleep(std::time::Duration::from_secs(
-                config::MPC_BARRIER_POLL_SECS,
-            ))
-            .await;
         }
 
         Ok(())

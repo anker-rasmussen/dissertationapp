@@ -96,7 +96,7 @@ pub const DEFAULT_MPC_PROTOCOL: &str = "mascot-party.x";
 // --- MPC Orchestrator ---
 
 /// Delay before first route collection check (allows late parties to publish).
-pub const MPC_ROUTE_ANNOUNCE_DELAY_SECS: u64 = 2;
+pub const MPC_ROUTE_ANNOUNCE_DELAY_SECS: u64 = 1;
 
 /// Maximum wait for all parties to publish MPC routes.
 pub const MPC_ROUTE_COLLECTION_TIMEOUT_SECS: u64 = 45;
@@ -134,6 +134,31 @@ pub const MPC_PROGRESS_LOG_INTERVAL_SECS: u64 = 30;
 
 /// Retry interval for local MP-SPDZ TCP connect on Open.
 pub const MPC_ACCEPT_RETRY_SECS: u64 = 1;
+
+/// Environment variable to override the MPC private-route hop count.
+pub const MPC_ROUTE_HOP_COUNT_ENV: &str = "MPC_ROUTE_HOP_COUNT";
+
+/// Default MPC private-route hop count.
+pub const DEFAULT_MPC_ROUTE_HOP_COUNT: usize = 1;
+
+/// Return the configured MPC route hop count, clamped to Veilid's valid
+/// range of 1..=2. Reads `MPC_ROUTE_HOP_COUNT`, falling back to
+/// `DEFAULT_MPC_ROUTE_HOP_COUNT` when unset or invalid.
+pub fn mpc_route_hop_count() -> usize {
+    match std::env::var(MPC_ROUTE_HOP_COUNT_ENV) {
+        Ok(s) => match s.parse::<usize>() {
+            Ok(v) => v.clamp(1, 2),
+            Err(e) => {
+                warn!(
+                    "{}='{}' is not a valid usize ({}), using default {}",
+                    MPC_ROUTE_HOP_COUNT_ENV, s, e, DEFAULT_MPC_ROUTE_HOP_COUNT
+                );
+                DEFAULT_MPC_ROUTE_HOP_COUNT
+            }
+        },
+        Err(_) => DEFAULT_MPC_ROUTE_HOP_COUNT,
+    }
+}
 
 // --- MPC Execution ---
 
@@ -426,5 +451,35 @@ mod tests {
         }
 
         std::env::remove_var("VEILID_INSECURE_STORAGE");
+    }
+
+    #[test]
+    fn test_mpc_route_hop_count_default() {
+        let _guard = ENV_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::env::remove_var(MPC_ROUTE_HOP_COUNT_ENV);
+        assert_eq!(mpc_route_hop_count(), DEFAULT_MPC_ROUTE_HOP_COUNT);
+    }
+
+    #[test]
+    fn test_mpc_route_hop_count_from_env_clamped() {
+        let _guard = ENV_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        std::env::set_var(MPC_ROUTE_HOP_COUNT_ENV, "2");
+        assert_eq!(mpc_route_hop_count(), 2);
+
+        std::env::set_var(MPC_ROUTE_HOP_COUNT_ENV, "0");
+        assert_eq!(mpc_route_hop_count(), 1);
+
+        std::env::set_var(MPC_ROUTE_HOP_COUNT_ENV, "5");
+        assert_eq!(mpc_route_hop_count(), 2);
+
+        std::env::set_var(MPC_ROUTE_HOP_COUNT_ENV, "not-a-number");
+        assert_eq!(mpc_route_hop_count(), DEFAULT_MPC_ROUTE_HOP_COUNT);
+
+        std::env::remove_var(MPC_ROUTE_HOP_COUNT_ENV);
     }
 }

@@ -8,11 +8,12 @@
 //!     cargo run --release --bin bench-auction
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use market::config;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
 
 // ── Configuration ────────────────────────────────────────────────────
@@ -42,6 +43,32 @@ impl BenchConfig {
             warmup_secs: env_or("BENCH_WARMUP_SECS", 20),
         }
     }
+}
+
+/// Escalating per-phase deadlines for the post-bid fail-fast monitor
+/// (env-overridable; see `wait_for_outcome`).
+struct PhaseDeadlines {
+    route_secs: u64,
+    mpc_secs: u64,
+    key_secs: u64,
+}
+
+impl PhaseDeadlines {
+    fn from_env() -> Self {
+        Self {
+            route_secs: env_or("BENCH_ROUTE_DEADLINE_SECS", 180),
+            mpc_secs: env_or("BENCH_MPC_DEADLINE_SECS", 300),
+            key_secs: env_or("BENCH_KEY_DEADLINE_SECS", 90),
+        }
+    }
+}
+
+/// Metadata that is constant for the whole benchmark run (not per iteration).
+struct RunMeta {
+    machine: String,
+    git_commit: String,
+    veilid_commit: String,
+    hop_count: usize,
 }
 
 fn env_or<T: std::str::FromStr>(key: &str, default: T) -> T {
@@ -76,7 +103,12 @@ struct HeadlessParticipant {
 }
 
 impl HeadlessParticipant {
-    async fn spawn(offset: u16) -> anyhow::Result<Self> {
+    /// Spawn a headless node. `hop_count` and `protocol_binary` are passed
+    /// to the child's environment so its MPC route hop count and MP-SPDZ
+    /// protocol binary are inherited deterministically from the harness run,
+    /// rather than depending on whatever the child process happens to
+    /// default to.
+    async fn spawn(offset: u16, hop_count: usize, protocol_binary: &str) -> anyhow::Result<Self> {
         let binary_path = find_headless_binary()?;
 
         eprintln!(
@@ -87,6 +119,8 @@ impl HeadlessParticipant {
         let mut child = tokio::process::Command::new(&binary_path)
             .arg("--offset")
             .arg(offset.to_string())
+            .env(config::MPC_ROUTE_HOP_COUNT_ENV, hop_count.to_string())
+            .env(config::MPC_PROTOCOL_ENV, protocol_binary)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -229,8 +263,17 @@ impl HeadlessParticipant {
         let _ = self.child.kill().await;
     }
 
+    /// Drain and return all stderr lines captured so far. Destructive -
+    /// only call this once the caller is done needing the full history.
     fn take_stderr_lines(&self) -> Vec<String> {
         std::mem::take(&mut *self.stderr_lines.lock().unwrap())
+    }
+
+    /// Non-destructive copy of the stderr lines captured so far, for polling
+    /// BENCH: phase events while an iteration is still in progress (the full
+    /// history is drained later via `take_stderr_lines`).
+    fn stderr_lines_snapshot(&self) -> Vec<String> {
+        self.stderr_lines.lock().unwrap().clone()
     }
 }
 
@@ -270,7 +313,7 @@ fn find_headless_binary() -> anyhow::Result<PathBuf> {
         })
 }
 
-// ── Helpers: bid retry + decryption key polling ──────────────────────
+// ── Helpers: bid retry ────────────────────────────────────────────────
 
 async fn place_bid_with_retry(
     node: &mut HeadlessParticipant,
@@ -293,45 +336,25 @@ async fn place_bid_with_retry(
     }
 }
 
-async fn poll_decryption_key(
-    node: &mut HeadlessParticipant,
-    listing_key: &str,
-    timeout_secs: u64,
-) -> Option<String> {
-    let start = Instant::now();
-    let max_wait = Duration::from_secs(timeout_secs);
-    loop {
-        match node.get_decryption_key(listing_key).await {
-            Ok(Some(key)) => return Some(key),
-            Ok(None) => {}
-            Err(e) => {
-                let msg = e.to_string();
-                if msg.contains("Broken pipe") || msg.contains("stdout closed") {
-                    eprintln!("[bench] GetDecryptionKey fatal: {e}");
-                    return None;
-                }
-                eprintln!("[bench] GetDecryptionKey error (retrying): {e}");
-            }
-        }
-        if start.elapsed() > max_wait {
-            return None;
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-}
-
 // ── BENCH: line parsing ──────────────────────────────────────────────
 
-#[derive(Default)]
+/// Metrics parsed from a participant's captured `BENCH:` stderr lines.
+/// Fields are `None`/empty when the corresponding phase event never
+/// appeared - this is exactly the signal `wait_for_outcome` and
+/// `deepest_seller_phase_reason` use to judge how far an iteration got.
+#[derive(Default, Clone)]
 struct BenchMetrics {
-    route_exchange_secs: f64,
-    mpc_wall_secs: f64,
-    mpc_self_secs: f64,
-    data_sent_mb: f64,
-    rounds: u64,
-    global_data_mb: f64,
-    tunnel_bytes_sent: u64,
-    tunnel_bytes_recv: u64,
+    route_exchange_secs: Option<f64>,
+    synack_secs: Option<f64>,
+    compile_secs: Option<f64>,
+    mpc_wall_secs: Option<f64>,
+    mpc_self_secs: Option<f64>,
+    data_sent_mb: Option<f64>,
+    rounds: Option<u64>,
+    global_data_mb: Option<f64>,
+    tunnel_bytes_sent: Option<u64>,
+    tunnel_bytes_recv: Option<u64>,
+    app_calls_sent: Option<u64>,
 }
 
 fn parse_bench_lines(lines: &[String]) -> BenchMetrics {
@@ -345,17 +368,21 @@ fn parse_bench_lines(lines: &[String]) -> BenchMetrics {
             continue;
         };
         match v["event"].as_str() {
-            Some("phase") if v["name"] == "route_exchange" => {
-                m.route_exchange_secs = v["secs"].as_f64().unwrap_or(0.0);
-            }
+            Some("phase") => match v["name"].as_str() {
+                Some("route_exchange") => m.route_exchange_secs = v["secs"].as_f64(),
+                Some("synack") => m.synack_secs = v["secs"].as_f64(),
+                Some("compile") => m.compile_secs = v["secs"].as_f64(),
+                _ => {}
+            },
             Some("mpc_complete") => {
-                m.mpc_wall_secs = v["mpc_wall_secs"].as_f64().unwrap_or(0.0);
-                m.mpc_self_secs = v["mpc_self_secs"].as_f64().unwrap_or(0.0);
-                m.data_sent_mb = v["data_sent_mb"].as_f64().unwrap_or(0.0);
-                m.rounds = v["rounds"].as_u64().unwrap_or(0);
-                m.global_data_mb = v["global_data_mb"].as_f64().unwrap_or(0.0);
-                m.tunnel_bytes_sent = v["tunnel_bytes_sent"].as_u64().unwrap_or(0);
-                m.tunnel_bytes_recv = v["tunnel_bytes_recv"].as_u64().unwrap_or(0);
+                m.mpc_wall_secs = v["mpc_wall_secs"].as_f64();
+                m.mpc_self_secs = v["mpc_self_secs"].as_f64();
+                m.data_sent_mb = v["data_sent_mb"].as_f64();
+                m.rounds = v["rounds"].as_u64();
+                m.global_data_mb = v["global_data_mb"].as_f64();
+                m.tunnel_bytes_sent = v["tunnel_bytes_sent"].as_u64();
+                m.tunnel_bytes_recv = v["tunnel_bytes_recv"].as_u64();
+                m.app_calls_sent = v["app_calls_sent"].as_u64();
             }
             _ => {}
         }
@@ -363,97 +390,268 @@ fn parse_bench_lines(lines: &[String]) -> BenchMetrics {
     m
 }
 
-// ── CSV resume support ──────────────────────────────────────────────
-
-/// Count completed iterations per (protocol, devnet_size, party_count) from existing CSV.
-/// Returns a set of (devnet_size, party_count, iteration) tuples already done.
-fn load_completed_iterations(
-    path: &PathBuf,
-    protocol: &str,
-) -> std::collections::HashSet<(u32, usize, usize)> {
-    let mut done = std::collections::HashSet::new();
-    let contents = match std::fs::read_to_string(path) {
-        Ok(c) => c,
-        Err(_) => return done,
-    };
-    for line in contents.lines().skip(1) {
-        let cols: Vec<&str> = line.split(',').collect();
-        if cols.len() < 5 {
-            continue;
-        }
-        if cols[1] != protocol {
-            continue;
-        }
-        if let (Ok(devnet), Ok(parties), Ok(iter)) = (
-            cols[2].parse::<u32>(),
-            cols[3].parse::<usize>(),
-            cols[4].parse::<usize>(),
-        ) {
-            done.insert((devnet, parties, iter));
+/// Parse the seller's `"Parsed winner party ID from MPC output: {pid}"` log
+/// line (emitted by `mpc_execution::parse_seller_mpc_output`).
+fn extract_winner_party_id(lines: &[String]) -> Option<usize> {
+    const MARKER: &str = "Parsed winner party ID from MPC output: ";
+    for line in lines {
+        if let Some(idx) = line.find(MARKER) {
+            let rest = &line[idx + MARKER.len()..];
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            if let Ok(pid) = digits.parse::<usize>() {
+                return Some(pid);
+            }
         }
     }
-    done
+    None
 }
 
-// ── CSV output ───────────────────────────────────────────────────────
+// ── Failure classification ───────────────────────────────────────────
 
-const CSV_HEADER: &str = "timestamp,protocol,devnet_nodes,num_parties,iteration,total_secs,route_exchange_secs,mpc_wall_secs,mpc_self_secs,data_sent_mb,rounds,global_data_mb,tunnel_bytes_sent,tunnel_bytes_recv";
+/// Deepest phase reached before a trial failed. Used verbatim as the CSV
+/// `failure_reason` value (via `as_str`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailureReason {
+    Spawn,
+    WaitRoutes,
+    CreateListing,
+    PlaceBid,
+    RouteExchange,
+    SynAck,
+    Mpc,
+    Verification,
+    KeyDelivery,
+    /// Generic fallback for an inconclusive abort (e.g. the winner process
+    /// died with no BENCH evidence at all, not even route_exchange) - used
+    /// only when we truly can't attribute the failure to a specific phase.
+    Timeout,
+}
 
-fn append_csv_row(
-    path: &PathBuf,
-    protocol: &str,
-    devnet_nodes: u32,
-    parties: usize,
-    iteration: usize,
+impl FailureReason {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Spawn => "spawn",
+            Self::WaitRoutes => "wait_routes",
+            Self::CreateListing => "create_listing",
+            Self::PlaceBid => "place_bid",
+            Self::RouteExchange => "route_exchange",
+            Self::SynAck => "synack",
+            Self::Mpc => "mpc",
+            Self::Verification => "verification",
+            Self::KeyDelivery => "key_delivery",
+            Self::Timeout => "timeout",
+        }
+    }
+}
+
+/// Judge the deepest phase the seller reached from its BENCH events, for
+/// classifying an inconclusive failure (winner process died, or the
+/// mpc-stage deadline elapsed and we need to tell synack vs mpc apart).
+fn deepest_seller_phase_reason(m: &BenchMetrics) -> FailureReason {
+    if m.mpc_wall_secs.is_some() {
+        FailureReason::KeyDelivery
+    } else if m.synack_secs.is_some() || m.compile_secs.is_some() {
+        FailureReason::Mpc
+    } else if m.route_exchange_secs.is_some() {
+        FailureReason::SynAck
+    } else {
+        FailureReason::Timeout
+    }
+}
+
+// ── Post-bid fail-fast monitor ───────────────────────────────────────
+
+/// Outcome of `wait_for_outcome`, used to fill in the row's result fields.
+struct MonitorOutcome {
+    success: bool,
+    failure_reason: Option<FailureReason>,
+    /// Excludes the bidding window: computed relative to `t_deadline`, see
+    /// `TrialRow::total_secs` docs.
     total_secs: f64,
-    m: &BenchMetrics,
-) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    let needs_header = !path.exists()
-        || std::fs::metadata(path)
-            .map(|m| m.len() == 0)
-            .unwrap_or(true);
-
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-
-    if needs_header {
-        writeln!(f, "{CSV_HEADER}")?;
-    }
-
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-
-    writeln!(
-        f,
-        "{ts},{protocol},{},{},{iteration},{total_secs:.2},{:.2},{:.2},{:.2},{:.3},{},{:.3},{},{}",
-        devnet_nodes,
-        parties,
-        m.route_exchange_secs,
-        m.mpc_wall_secs,
-        m.mpc_self_secs,
-        m.data_sent_mb,
-        m.rounds,
-        m.global_data_mb,
-        m.tunnel_bytes_sent,
-        m.tunnel_bytes_recv,
-    )?;
-
-    Ok(())
+    verify_key_secs: Option<f64>,
 }
 
-// ── Playground devnet management ─────────────────────────────────────
+/// Poll for the winner's decryption key while enforcing escalating
+/// per-phase deadlines, all measured relative to the moment their triggering
+/// event appears (not cumulatively) - so a hang in any single phase aborts
+/// within that phase's own deadline rather than the sum of all of them.
+///
+/// Stops as soon as either: the winner receives a key (success, or a
+/// `Verification` failure if it doesn't match `expected_key`), or a phase
+/// deadline is breached (a "mid-auction timeout" / "key polling" failure,
+/// classified by the deepest BENCH phase event seen in the seller's stderr).
+async fn wait_for_outcome(
+    participants: &mut [HeadlessParticipant],
+    winner_idx: usize,
+    listing_key: &str,
+    expected_key: &str,
+    t_deadline: Instant,
+    deadlines: &PhaseDeadlines,
+) -> MonitorOutcome {
+    enum Stage {
+        RouteExchange,
+        MpcComplete,
+        KeyDelivery,
+    }
+
+    let poll_interval = Duration::from_millis(500);
+    let mut stage = Stage::RouteExchange;
+    let mut stage_deadline = t_deadline + Duration::from_secs(deadlines.route_secs);
+    let mut mpc_complete_seen_at: Option<Instant> = None;
+
+    loop {
+        match participants[winner_idx]
+            .get_decryption_key(listing_key)
+            .await
+        {
+            Ok(Some(key)) => {
+                let now = Instant::now();
+                let success = key == expected_key;
+                return MonitorOutcome {
+                    success,
+                    failure_reason: (!success).then_some(FailureReason::Verification),
+                    total_secs: now.saturating_duration_since(t_deadline).as_secs_f64(),
+                    verify_key_secs: mpc_complete_seen_at
+                        .map(|t0| now.saturating_duration_since(t0).as_secs_f64()),
+                };
+            }
+            Ok(None) => {}
+            Err(e) => {
+                let msg = e.to_string();
+                if msg.contains("Broken pipe") || msg.contains("stdout closed") {
+                    eprintln!("[bench] Winner node died: {e}");
+                    let seller_metrics =
+                        parse_bench_lines(&participants[0].stderr_lines_snapshot());
+                    let now = Instant::now();
+                    return MonitorOutcome {
+                        success: false,
+                        failure_reason: Some(deepest_seller_phase_reason(&seller_metrics)),
+                        total_secs: now.saturating_duration_since(t_deadline).as_secs_f64(),
+                        verify_key_secs: None,
+                    };
+                }
+                eprintln!("[bench] GetDecryptionKey error (retrying): {e}");
+            }
+        }
+
+        let seller_metrics = parse_bench_lines(&participants[0].stderr_lines_snapshot());
+        let now = Instant::now();
+
+        match stage {
+            Stage::RouteExchange => {
+                if seller_metrics.route_exchange_secs.is_some() {
+                    stage = Stage::MpcComplete;
+                    stage_deadline = now + Duration::from_secs(deadlines.mpc_secs);
+                } else if now >= stage_deadline {
+                    return MonitorOutcome {
+                        success: false,
+                        failure_reason: Some(FailureReason::RouteExchange),
+                        total_secs: now.saturating_duration_since(t_deadline).as_secs_f64(),
+                        verify_key_secs: None,
+                    };
+                }
+            }
+            Stage::MpcComplete => {
+                if seller_metrics.mpc_wall_secs.is_some() {
+                    mpc_complete_seen_at = Some(now);
+                    stage = Stage::KeyDelivery;
+                    stage_deadline = now + Duration::from_secs(deadlines.key_secs);
+                } else if now >= stage_deadline {
+                    return MonitorOutcome {
+                        success: false,
+                        failure_reason: Some(deepest_seller_phase_reason(&seller_metrics)),
+                        total_secs: now.saturating_duration_since(t_deadline).as_secs_f64(),
+                        verify_key_secs: None,
+                    };
+                }
+            }
+            Stage::KeyDelivery => {
+                if now >= stage_deadline {
+                    return MonitorOutcome {
+                        success: false,
+                        failure_reason: Some(FailureReason::KeyDelivery),
+                        total_secs: now.saturating_duration_since(t_deadline).as_secs_f64(),
+                        verify_key_secs: mpc_complete_seen_at
+                            .map(|t0| now.saturating_duration_since(t0).as_secs_f64()),
+                    };
+                }
+            }
+        }
+
+        tokio::time::sleep(poll_interval).await;
+    }
+}
+
+// ── Telemetry ─────────────────────────────────────────────────────────
+
+/// Read `VmHWM` (peak resident set size) for a process from `/proc/<pid>/status`, in MB.
+fn read_vm_hwm_mb(pid: u32) -> Option<f64> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            let kb: f64 = rest.trim().trim_end_matches("kB").trim().parse().ok()?;
+            return Some(kb / 1024.0);
+        }
+    }
+    None
+}
+
+/// Max `VmHWM` across all of the trial's `market-headless` children.
+fn max_rss_mb(participants: &[HeadlessParticipant]) -> Option<f64> {
+    participants
+        .iter()
+        .filter_map(|p| p.child.id().and_then(read_vm_hwm_mb))
+        .fold(None, |acc: Option<f64>, v| {
+            Some(acc.map_or(v, |a| a.max(v)))
+        })
+}
+
+/// 1-minute load average from `/proc/loadavg`.
+fn load_avg_1m() -> f64 {
+    std::fs::read_to_string("/proc/loadavg")
+        .ok()
+        .and_then(|s| s.split_whitespace().next().map(str::to_string))
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(0.0)
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+// ── Git / host metadata ──────────────────────────────────────────────
+
+fn short_hostname() -> String {
+    Command::new("hostname")
+        .arg("-s")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn short_git_commit(repo_dir: &Path) -> String {
+    Command::new("git")
+        .args(["rev-parse", "--short", "HEAD"])
+        .current_dir(repo_dir)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string())
+}
 
 /// Search paths for veilid workspace binaries: submodule (Repos/veilid inside
 /// dissertation) and standalone (~/Repos/veilid).
-fn find_veilid_binary(name: &str, hint: &str) -> PathBuf {
+fn veilid_binary_candidates(name: &str) -> Vec<PathBuf> {
     let submodule_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -464,7 +662,7 @@ fn find_veilid_binary(name: &str, hint: &str) -> PathBuf {
         .map(|h| h.join("Repos/veilid"))
         .unwrap_or_default();
     // Check ~/Repos/veilid first since it may have patches not in the submodule
-    let candidates: Vec<PathBuf> = [&home_dir, &submodule_dir]
+    [&home_dir, &submodule_dir]
         .iter()
         .flat_map(|dir| {
             [
@@ -472,7 +670,11 @@ fn find_veilid_binary(name: &str, hint: &str) -> PathBuf {
                 dir.join(format!("target/debug/{name}")),
             ]
         })
-        .collect();
+        .collect()
+}
+
+fn find_veilid_binary(name: &str, hint: &str) -> PathBuf {
+    let candidates = veilid_binary_candidates(name);
     candidates
         .iter()
         .find(|p| p.exists())
@@ -487,6 +689,44 @@ fn find_veilid_binary(name: &str, hint: &str) -> PathBuf {
             );
             std::process::exit(1);
         })
+}
+
+/// Best-effort lookup used only for `veilid_commit` metadata; unlike
+/// `find_veilid_binary` this never exits the process, since harnesses that
+/// skip devnet management (`BENCH_SKIP_DEVNET_RESTART`) may have no local
+/// veilid checkout to resolve at all.
+fn find_veilid_binary_optional(name: &str) -> Option<PathBuf> {
+    veilid_binary_candidates(name)
+        .into_iter()
+        .find(|p| p.exists())
+}
+
+/// Short HEAD commit of whichever veilid checkout supplied the binaries,
+/// derived from the resolved binary's ancestor directory (binary lives at
+/// `<repo>/target/{release,debug}/<name>`, so 3 ancestors up is the repo root).
+fn veilid_commit() -> String {
+    find_veilid_binary_optional("veilid-server")
+        .or_else(|| find_veilid_binary_optional("veilid-playground"))
+        .and_then(|bin| bin.ancestors().nth(3).map(Path::to_path_buf))
+        .map(|repo| short_git_commit(&repo))
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+/// Map a short protocol label (as used for the CSV `protocol` column and
+/// pkill patterns) to the actual MP-SPDZ binary name expected by
+/// `MPC_PROTOCOL`. Passes through values that already look like a binary
+/// name (end in `.x`) or aren't recognized, so a caller who already knows
+/// the exact binary name can just use it directly.
+fn protocol_binary_name(label: &str) -> String {
+    if label.ends_with(".x") {
+        return label.to_string();
+    }
+    match label {
+        "mascot" => "mascot-party.x".to_string(),
+        "shamir" => "shamir-party.x".to_string(),
+        "replicated-ring" | "replicated_ring" | "ring" => "replicated-ring-party.x".to_string(),
+        other => format!("{other}-party.x"),
+    }
 }
 
 fn playground_binary_path() -> PathBuf {
@@ -591,6 +831,220 @@ fn playground_restart(desired_nodes: u32, warmup_secs: u64) -> anyhow::Result<st
     Ok(child)
 }
 
+// ── CSV row (v2 schema) ───────────────────────────────────────────────
+
+/// One row of the v2 benchmark CSV. Every trial (success or failure)
+/// produces exactly one of these, written from a single call site in
+/// `main`.  Optional fields are left `None` (empty CSV cell) when the
+/// corresponding phase was never reached.
+struct TrialRow {
+    timestamp: u64,
+    machine: String,
+    git_commit: String,
+    veilid_commit: String,
+    protocol: String,
+    devnet_nodes: u32,
+    num_parties: usize,
+    iteration: usize,
+    hop_count: usize,
+    warm_devnet: bool,
+    warmup_mode: String,
+    auction_duration_secs: u64,
+    success: bool,
+    failure_reason: Option<String>,
+    mpc_output_correct: Option<bool>,
+    listing_secs: Option<f64>,
+    route_exchange_secs: Option<f64>,
+    synack_secs: Option<f64>,
+    compile_secs: Option<f64>,
+    mpc_wall_secs: Option<f64>,
+    mpc_self_secs: Option<f64>,
+    verify_key_secs: Option<f64>,
+    /// Excludes the bidding window by design: `t_deadline` = the instant
+    /// listing creation completed + `auction_duration_secs`; this field is
+    /// `key-receipt-or-abort instant - t_deadline`, clamped to 0 for
+    /// failures that happen before the deadline (spawn/wait_routes/
+    /// create_listing/place_bid). It measures MPC-and-verification latency,
+    /// not "how long the whole trial took wall-clock".
+    total_secs: f64,
+    data_sent_mb: Option<f64>,
+    rounds: Option<u64>,
+    global_data_mb: Option<f64>,
+    tunnel_bytes_sent: Option<u64>,
+    tunnel_bytes_recv: Option<u64>,
+    app_calls_sent: Option<u64>,
+    max_rss_mb: Option<f64>,
+    load_avg_1m: f64,
+}
+
+impl TrialRow {
+    fn new(
+        meta: &RunMeta,
+        cfg: &BenchConfig,
+        devnet_nodes: u32,
+        num_parties: usize,
+        iteration: usize,
+        protocol: &str,
+    ) -> Self {
+        Self {
+            timestamp: unix_now(),
+            machine: meta.machine.clone(),
+            git_commit: meta.git_commit.clone(),
+            veilid_commit: meta.veilid_commit.clone(),
+            protocol: protocol.to_string(),
+            devnet_nodes,
+            num_parties,
+            iteration,
+            hop_count: meta.hop_count,
+            warm_devnet: false,
+            warmup_mode: "fixed".to_string(),
+            auction_duration_secs: cfg.auction_duration_secs,
+            success: false,
+            failure_reason: None,
+            mpc_output_correct: None,
+            listing_secs: None,
+            route_exchange_secs: None,
+            synack_secs: None,
+            compile_secs: None,
+            mpc_wall_secs: None,
+            mpc_self_secs: None,
+            verify_key_secs: None,
+            total_secs: 0.0,
+            data_sent_mb: None,
+            rounds: None,
+            global_data_mb: None,
+            tunnel_bytes_sent: None,
+            tunnel_bytes_recv: None,
+            app_calls_sent: None,
+            max_rss_mb: None,
+            load_avg_1m: 0.0,
+        }
+    }
+
+    fn to_csv_line(&self) -> String {
+        format!(
+            "{ts},{machine},{git},{veilid},{protocol},{devnet},{parties},{iter},{hop},{warm},{warmup_mode},{dur},{success},{reason},{correct},\
+             {listing},{route},{synack},{compile},{mpc_wall},{mpc_self},{verify_key},{total:.2},\
+             {data_mb},{rounds},{global_mb},{tsent},{trecv},{calls},{rss},{load:.2}",
+            ts = self.timestamp,
+            machine = self.machine,
+            git = self.git_commit,
+            veilid = self.veilid_commit,
+            protocol = self.protocol,
+            devnet = self.devnet_nodes,
+            parties = self.num_parties,
+            iter = self.iteration,
+            hop = self.hop_count,
+            warm = self.warm_devnet,
+            warmup_mode = self.warmup_mode,
+            dur = self.auction_duration_secs,
+            success = self.success,
+            reason = self.failure_reason.as_deref().unwrap_or(""),
+            correct = fmt_bool_opt(self.mpc_output_correct),
+            listing = fmt_f64(self.listing_secs, 2),
+            route = fmt_f64(self.route_exchange_secs, 2),
+            synack = fmt_f64(self.synack_secs, 2),
+            compile = fmt_f64(self.compile_secs, 2),
+            mpc_wall = fmt_f64(self.mpc_wall_secs, 2),
+            mpc_self = fmt_f64(self.mpc_self_secs, 2),
+            verify_key = fmt_f64(self.verify_key_secs, 2),
+            total = self.total_secs,
+            data_mb = fmt_f64(self.data_sent_mb, 3),
+            rounds = fmt_u64(self.rounds),
+            global_mb = fmt_f64(self.global_data_mb, 3),
+            tsent = fmt_u64(self.tunnel_bytes_sent),
+            trecv = fmt_u64(self.tunnel_bytes_recv),
+            calls = fmt_u64(self.app_calls_sent),
+            rss = fmt_f64(self.max_rss_mb, 1),
+            load = self.load_avg_1m,
+        )
+    }
+}
+
+fn fmt_f64(v: Option<f64>, decimals: usize) -> String {
+    v.map(|x| format!("{x:.decimals$}")).unwrap_or_default()
+}
+
+fn fmt_u64(v: Option<u64>) -> String {
+    v.map(|x| x.to_string()).unwrap_or_default()
+}
+
+fn fmt_bool_opt(v: Option<bool>) -> String {
+    v.map(|b| b.to_string()).unwrap_or_default()
+}
+
+const CSV_HEADER: &str = "timestamp,machine,git_commit,veilid_commit,protocol,devnet_nodes,num_parties,iteration,hop_count,warm_devnet,warmup_mode,auction_duration_secs,success,failure_reason,mpc_output_correct,listing_secs,route_exchange_secs,synack_secs,compile_secs,mpc_wall_secs,mpc_self_secs,verify_key_secs,total_secs,data_sent_mb,rounds,global_data_mb,tunnel_bytes_sent,tunnel_bytes_recv,app_calls_sent,max_rss_mb,load_avg_1m";
+
+fn append_csv_row(path: &PathBuf, row: &TrialRow) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let needs_header = !path.exists()
+        || std::fs::metadata(path)
+            .map(|m| m.len() == 0)
+            .unwrap_or(true);
+
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+
+    if needs_header {
+        writeln!(f, "{CSV_HEADER}")?;
+    }
+    writeln!(f, "{}", row.to_csv_line())?;
+
+    Ok(())
+}
+
+// ── CSV resume support ──────────────────────────────────────────────
+
+/// Count completed iterations per (protocol, devnet_size, party_count) from existing CSV.
+/// Returns a set of (devnet_size, party_count, iteration) tuples already done.
+///
+/// v2 column positions (zero-based, per `CSV_HEADER`): protocol=4,
+/// devnet_nodes=5, num_parties=6, iteration=7, success=12, failure_reason=13.
+/// A prior row only counts as "done" (skipped on resume) if it succeeded, or
+/// failed at a phase other than spawn - a spawn failure usually signals a
+/// transient environment problem (port collision, stale process, etc.)
+/// rather than a real result, so those are always retried. The skip
+/// granularity stays per-(devnet,parties,iteration), same as before; a
+/// (devnet,parties) "cell" is implicitly complete once all of its
+/// `0..iters` iterations have a qualifying row.
+fn load_completed_iterations(
+    path: &PathBuf,
+    protocol: &str,
+) -> std::collections::HashSet<(u32, usize, usize)> {
+    let mut done = std::collections::HashSet::new();
+    let contents = match std::fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(_) => return done,
+    };
+    for line in contents.lines().skip(1) {
+        let cols: Vec<&str> = line.split(',').collect();
+        if cols.len() < 14 {
+            continue;
+        }
+        if cols[4] != protocol {
+            continue;
+        }
+        let (Ok(devnet), Ok(parties), Ok(iter)) = (
+            cols[5].parse::<u32>(),
+            cols[6].parse::<usize>(),
+            cols[7].parse::<usize>(),
+        ) else {
+            continue;
+        };
+        let success = cols[12] == "true";
+        let failure_reason = cols[13];
+        if success || failure_reason != "spawn" {
+            done.insert((devnet, parties, iter));
+        }
+    }
+    done
+}
+
 // ── Main ─────────────────────────────────────────────────────────────
 
 #[tokio::main]
@@ -598,16 +1052,28 @@ async fn main() -> anyhow::Result<()> {
     let cfg = BenchConfig::from_env();
     let mpc_protocol = std::env::var("BENCH_MPC_PROTOCOL").unwrap_or_else(|_| "mascot".into());
 
+    let meta = RunMeta {
+        machine: short_hostname(),
+        git_commit: short_git_commit(&PathBuf::from(env!("CARGO_MANIFEST_DIR"))),
+        veilid_commit: veilid_commit(),
+        hop_count: config::mpc_route_hop_count(),
+    };
+
     eprintln!("[bench] Veilid MPC Auction Benchmark");
     eprintln!(
-        "[bench] party_counts={:?}, devnet_sizes={:?}, iters={}, protocol={}, warmup={}s, auction_duration={}s, out={}",
+        "[bench] party_counts={:?}, devnet_sizes={:?}, iters={}, protocol={}, hop_count={}, warmup={}s, auction_duration={}s, out={}",
         cfg.party_counts,
         cfg.devnet_sizes,
         cfg.iters,
         mpc_protocol,
+        meta.hop_count,
         cfg.warmup_secs,
         cfg.auction_duration_secs,
         cfg.out_path.display()
+    );
+    eprintln!(
+        "[bench] machine={} git_commit={} veilid_commit={}",
+        meta.machine, meta.git_commit, meta.veilid_commit
     );
 
     // Load already-completed iterations so we can resume
@@ -651,15 +1117,25 @@ async fn main() -> anyhow::Result<()> {
                     cfg.iters
                 );
 
-                let result =
-                    run_auction_iteration(&cfg, devnet_size, parties, iter, &mpc_protocol).await;
+                let row =
+                    run_auction_iteration(&cfg, devnet_size, parties, iter, &mpc_protocol, &meta)
+                        .await;
 
-                match result {
-                    Ok(()) => {}
-                    Err(e) => {
-                        eprintln!("[bench] Iteration FAILED: {e}");
-                        eprintln!("[bench] Continuing to next iteration...");
-                    }
+                if row.success {
+                    eprintln!(
+                        "[bench] Iteration succeeded (total_secs={:.1})",
+                        row.total_secs
+                    );
+                } else {
+                    eprintln!(
+                        "[bench] Iteration FAILED: {} (total_secs={:.1})",
+                        row.failure_reason.as_deref().unwrap_or("unknown"),
+                        row.total_secs
+                    );
+                }
+
+                if let Err(e) = append_csv_row(&cfg.out_path, &row) {
+                    eprintln!("[bench] Failed to write CSV row: {e}");
                 }
             }
         }
@@ -679,13 +1155,82 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Aggregate final BENCH metrics across all participants into `row`, and
+/// derive `mpc_output_correct` from the seller's parsed winner-party log
+/// line. Always run once an iteration reaches the post-bid monitor
+/// (success or failure), so a trial that failed partway through the MPC
+/// flow still gets whatever partial phase timings it managed to emit.
+///
+/// mpc_wall/mpc_self = MAX across parties, tunnel bytes and app_calls_sent =
+/// SUM across parties; route_exchange/synack/compile/data_sent_mb/rounds/
+/// global_data_mb come from the seller (party 0) only.
+fn apply_final_metrics(
+    row: &mut TrialRow,
+    participants: &mut [HeadlessParticipant],
+    num_parties: usize,
+) {
+    let seller_lines = participants[0].take_stderr_lines();
+    let seller_metrics = parse_bench_lines(&seller_lines);
+
+    row.route_exchange_secs = seller_metrics.route_exchange_secs;
+    row.synack_secs = seller_metrics.synack_secs;
+    row.compile_secs = seller_metrics.compile_secs;
+    row.data_sent_mb = seller_metrics.data_sent_mb;
+    row.rounds = seller_metrics.rounds;
+    row.global_data_mb = seller_metrics.global_data_mb;
+
+    let mut mpc_wall_max = seller_metrics.mpc_wall_secs;
+    let mut mpc_self_max = seller_metrics.mpc_self_secs;
+    let mut tunnel_sent_total = seller_metrics.tunnel_bytes_sent;
+    let mut tunnel_recv_total = seller_metrics.tunnel_bytes_recv;
+    let mut app_calls_sent_total = seller_metrics.app_calls_sent;
+
+    for p in participants.iter().skip(1) {
+        let m = parse_bench_lines(&p.take_stderr_lines());
+        if let Some(w) = m.mpc_wall_secs {
+            mpc_wall_max = Some(mpc_wall_max.map_or(w, |cur: f64| cur.max(w)));
+        }
+        if let Some(s) = m.mpc_self_secs {
+            mpc_self_max = Some(mpc_self_max.map_or(s, |cur: f64| cur.max(s)));
+        }
+        if let Some(b) = m.tunnel_bytes_sent {
+            tunnel_sent_total = Some(tunnel_sent_total.unwrap_or(0) + b);
+        }
+        if let Some(b) = m.tunnel_bytes_recv {
+            tunnel_recv_total = Some(tunnel_recv_total.unwrap_or(0) + b);
+        }
+        if let Some(a) = m.app_calls_sent {
+            app_calls_sent_total = Some(app_calls_sent_total.unwrap_or(0) + a);
+        }
+    }
+
+    row.mpc_wall_secs = mpc_wall_max;
+    row.mpc_self_secs = mpc_self_max;
+    row.tunnel_bytes_sent = tunnel_sent_total;
+    row.tunnel_bytes_recv = tunnel_recv_total;
+    row.app_calls_sent = app_calls_sent_total;
+
+    // Highest bid is placed by the last bidder (see bid amount assignment
+    // in run_auction_iteration), so the expected winner party ID is always
+    // num_parties - 1.
+    let expected_winner_pid = num_parties - 1;
+    row.mpc_output_correct =
+        extract_winner_party_id(&seller_lines).map(|pid| pid == expected_winner_pid);
+}
+
+#[allow(clippy::too_many_lines)]
 async fn run_auction_iteration(
     cfg: &BenchConfig,
     devnet_nodes: u32,
     parties: usize,
     iter: usize,
     mpc_protocol: &str,
-) -> anyhow::Result<()> {
+    meta: &RunMeta,
+) -> TrialRow {
+    let mut row = TrialRow::new(meta, cfg, devnet_nodes, parties, iter, mpc_protocol);
+    let deadlines = PhaseDeadlines::from_env();
+    let protocol_binary = protocol_binary_name(mpc_protocol);
+
     // Kill orphaned MPC processes from previous iterations
     let _ = Command::new("pkill")
         .args(["-9", "-f", "mascot-party.x"])
@@ -710,121 +1255,268 @@ async fn run_auction_iteration(
         let _ = std::fs::remove_dir_all(format!("/tmp/market-headless-{offset}"));
     }
 
-    // Spawn all participants concurrently
-    let offsets: Vec<u16> = (base_offset..base_offset + parties as u16).collect();
-    let mut participants = Vec::with_capacity(parties);
-    let mut spawn_futs = Vec::with_capacity(parties);
-    for &offset in &offsets {
-        spawn_futs.push(HeadlessParticipant::spawn(offset));
-    }
-    let results = futures::future::join_all(spawn_futs).await;
-    for result in results {
-        participants.push(result?);
-    }
+    'trial: {
+        // Spawn all participants concurrently
+        let offsets: Vec<u16> = (base_offset..base_offset + parties as u16).collect();
+        let mut spawn_futs = Vec::with_capacity(parties);
+        for &offset in &offsets {
+            spawn_futs.push(HeadlessParticipant::spawn(
+                offset,
+                meta.hop_count,
+                &protocol_binary,
+            ));
+        }
+        let spawn_results = futures::future::join_all(spawn_futs).await;
+        let mut participants = Vec::with_capacity(parties);
+        let mut spawn_failed = false;
+        for result in spawn_results {
+            match result {
+                Ok(p) => participants.push(p),
+                Err(e) => {
+                    eprintln!("[bench] Spawn failed: {e}");
+                    spawn_failed = true;
+                }
+            }
+        }
+        if spawn_failed {
+            row.failure_reason = Some(FailureReason::Spawn.as_str().to_string());
+            break 'trial;
+        }
 
-    // Wait for routes
-    eprintln!("[bench] Waiting for routes...");
-    for p in &mut participants {
-        p.wait_for_routes(30).await?;
-    }
-    eprintln!("[bench] All routes ready");
+        // Wait for routes
+        eprintln!("[bench] Waiting for routes...");
+        let mut wait_routes_failed = false;
+        for p in &mut participants {
+            if let Err(e) = p.wait_for_routes(30).await {
+                eprintln!("[bench] WaitForRoutes failed: {e}");
+                wait_routes_failed = true;
+                break;
+            }
+        }
+        if wait_routes_failed {
+            row.failure_reason = Some(FailureReason::WaitRoutes.as_str().to_string());
+            break 'trial;
+        }
+        eprintln!("[bench] All routes ready");
 
-    let wall_start = Instant::now();
+        // Seller creates listing
+        eprintln!("[bench] Seller creating listing...");
+        let listing_start = Instant::now();
+        let listing_result = participants[0]
+            .create_listing(
+                "Bench Item",
+                "benchmark content payload",
+                100,
+                cfg.auction_duration_secs,
+            )
+            .await;
+        row.listing_secs = Some(listing_start.elapsed().as_secs_f64());
+        let (listing_key, expected_key) = match listing_result {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[bench] CreateListing failed: {e}");
+                row.failure_reason = Some(FailureReason::CreateListing.as_str().to_string());
+                break 'trial;
+            }
+        };
+        eprintln!(
+            "[bench] Listing created: {}...",
+            &listing_key[..20.min(listing_key.len())]
+        );
 
-    // Seller creates listing
-    eprintln!("[bench] Seller creating listing...");
-    let (listing_key, expected_key) = participants[0]
-        .create_listing(
-            "Bench Item",
-            "benchmark content payload",
-            100,
-            cfg.auction_duration_secs,
+        // t_deadline anchors total_secs (which excludes the bidding window)
+        // and the post-bid escalating phase deadlines below.
+        let t_deadline = Instant::now() + Duration::from_secs(cfg.auction_duration_secs);
+
+        // Bidders place bids concurrently (sequential placement could overrun
+        // the bidding window at high N).
+        eprintln!("[bench] Placing bids concurrently...");
+        let bid_futs: Vec<_> = participants[1..]
+            .iter_mut()
+            .enumerate()
+            .map(|(i, bidder)| {
+                let amount = 200 + i as u64;
+                eprintln!("[bench] Bidder {} placing bid ({amount})...", bidder.offset);
+                place_bid_with_retry(bidder, &listing_key, amount, 30)
+            })
+            .collect();
+        let bid_results = futures::future::join_all(bid_futs).await;
+        if let Some(e) = bid_results.into_iter().find_map(Result::err) {
+            eprintln!("[bench] PlaceBid failed: {e}");
+            row.failure_reason = Some(FailureReason::PlaceBid.as_str().to_string());
+            row.total_secs = Instant::now()
+                .saturating_duration_since(t_deadline)
+                .as_secs_f64();
+            break 'trial;
+        }
+
+        // The highest bidder is the last one (highest amount)
+        let winner_idx = parties - 1;
+
+        eprintln!("[bench] Monitoring MPC progress (fail-fast escalating deadlines)...");
+        let outcome = wait_for_outcome(
+            &mut participants,
+            winner_idx,
+            &listing_key,
+            &expected_key,
+            t_deadline,
+            &deadlines,
         )
-        .await?;
-    eprintln!(
-        "[bench] Listing created: {}...",
-        &listing_key[..20.min(listing_key.len())]
-    );
+        .await;
 
-    // Bidders place bids with retry
-    for (i, bidder) in participants[1..].iter_mut().enumerate() {
-        let amount = 200 + i as u64;
-        eprintln!("[bench] Bidder {} placing bid ({amount})...", bidder.offset);
-        place_bid_with_retry(bidder, &listing_key, amount, 30).await?;
-    }
+        row.success = outcome.success;
+        row.failure_reason = outcome.failure_reason.map(|r| r.as_str().to_string());
+        row.total_secs = outcome.total_secs;
+        row.verify_key_secs = outcome.verify_key_secs;
 
-    // The highest bidder is the last one (highest amount)
-    let winner_idx = parties - 1; // index into participants[]
+        // Read RSS before shutdown while the children are still alive.
+        row.max_rss_mb = max_rss_mb(&participants);
 
-    // Poll winner for decryption key
-    eprintln!("[bench] Polling for MPC + post-MPC verification (max 600s)...");
-    let winner_key = poll_decryption_key(&mut participants[winner_idx], &listing_key, 600).await;
-
-    let total_secs = wall_start.elapsed().as_secs_f64();
-
-    if let Some(ref key) = winner_key {
-        if key == &expected_key {
-            eprintln!("[bench] SUCCESS: Winner got correct decryption key in {total_secs:.1}s");
-        } else {
-            eprintln!("[bench] WARNING: Winner key mismatch! expected={expected_key}, got={key}");
+        // Shutdown all participants
+        for p in &mut participants {
+            p.shutdown().await;
         }
-    } else {
-        eprintln!("[bench] FAILURE: Winner did not receive decryption key within 600s");
+
+        apply_final_metrics(&mut row, &mut participants, parties);
     }
 
-    // Parse BENCH: lines from ALL participants, not just seller.
-    // MPC wall time = MAX across all parties (last to finish defines true completion).
-    // Tunnel bytes = SUM across all parties (total network cost).
-    // Route exchange + protocol metadata come from the seller (party 0).
-    let seller_metrics = parse_bench_lines(&participants[0].take_stderr_lines());
-    let mut mpc_wall_max = seller_metrics.mpc_wall_secs;
-    let mut mpc_self_max = seller_metrics.mpc_self_secs;
-    let mut tunnel_sent_total = seller_metrics.tunnel_bytes_sent;
-    let mut tunnel_recv_total = seller_metrics.tunnel_bytes_recv;
-    for p in participants.iter().skip(1) {
-        let m = parse_bench_lines(&p.take_stderr_lines());
-        if m.mpc_wall_secs > mpc_wall_max {
-            mpc_wall_max = m.mpc_wall_secs;
+    row.timestamp = unix_now();
+    row.load_avg_1m = load_avg_1m();
+    row
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_meta() -> RunMeta {
+        RunMeta {
+            machine: "test-host".to_string(),
+            git_commit: "abc1234".to_string(),
+            veilid_commit: "def5678".to_string(),
+            hop_count: 1,
         }
-        if m.mpc_self_secs > mpc_self_max {
-            mpc_self_max = m.mpc_self_secs;
+    }
+
+    fn sample_cfg() -> BenchConfig {
+        BenchConfig {
+            party_counts: vec![3],
+            devnet_sizes: vec![20],
+            iters: 1,
+            auction_duration_secs: 15,
+            out_path: PathBuf::from("/tmp/unused.csv"),
+            skip_devnet_restart: true,
+            warmup_secs: 0,
         }
-        tunnel_sent_total += m.tunnel_bytes_sent;
-        tunnel_recv_total += m.tunnel_bytes_recv;
-    }
-    let metrics = BenchMetrics {
-        route_exchange_secs: seller_metrics.route_exchange_secs,
-        mpc_wall_secs: mpc_wall_max,
-        mpc_self_secs: mpc_self_max,
-        data_sent_mb: seller_metrics.data_sent_mb,
-        rounds: seller_metrics.rounds,
-        global_data_mb: seller_metrics.global_data_mb,
-        tunnel_bytes_sent: tunnel_sent_total,
-        tunnel_bytes_recv: tunnel_recv_total,
-    };
-
-    // Shutdown all participants
-    for p in &mut participants {
-        p.shutdown().await;
     }
 
-    // Write CSV row
-    append_csv_row(
-        &cfg.out_path,
-        mpc_protocol,
-        devnet_nodes,
-        parties,
-        iter,
-        total_secs,
-        &metrics,
-    )?;
-    eprintln!(
-        "[bench] CSV row written: total={total_secs:.1}s route_exchange={:.1}s mpc_wall={:.1}s mpc_self={:.1}s rounds={}",
-        metrics.route_exchange_secs,
-        metrics.mpc_wall_secs,
-        metrics.mpc_self_secs,
-        metrics.rounds,
-    );
+    #[test]
+    fn csv_header_field_count_matches_row() {
+        let header_fields = CSV_HEADER.split(',').count();
+        let row = TrialRow::new(&sample_meta(), &sample_cfg(), 20, 3, 0, "mascot");
+        let row_fields = row.to_csv_line().split(',').count();
+        assert_eq!(header_fields, row_fields);
+    }
 
-    Ok(())
+    #[test]
+    fn failed_row_leaves_optional_fields_empty() {
+        let mut row = TrialRow::new(&sample_meta(), &sample_cfg(), 20, 3, 0, "mascot");
+        row.failure_reason = Some(FailureReason::RouteExchange.as_str().to_string());
+        let line = row.to_csv_line();
+        let cols: Vec<&str> = line.split(',').collect();
+        assert_eq!(cols[12], "false"); // success
+        assert_eq!(cols[13], "route_exchange"); // failure_reason
+        assert_eq!(cols[14], ""); // mpc_output_correct empty
+        assert_eq!(cols[16], ""); // route_exchange_secs empty (never populated here)
+        assert_eq!(cols[29], ""); // max_rss_mb empty
+    }
+
+    #[test]
+    fn successful_row_formats_numeric_fields() {
+        let mut row = TrialRow::new(&sample_meta(), &sample_cfg(), 20, 5, 2, "mascot");
+        row.success = true;
+        row.route_exchange_secs = Some(1.5);
+        row.mpc_wall_secs = Some(12.345);
+        row.tunnel_bytes_sent = Some(4096);
+        row.total_secs = 3.2;
+        let line = row.to_csv_line();
+        let cols: Vec<&str> = line.split(',').collect();
+        assert_eq!(cols.len(), CSV_HEADER.split(',').count());
+        assert_eq!(cols[12], "true");
+        assert_eq!(cols[16], "1.50");
+        assert_eq!(cols[19], "12.35"); // 2-decimal rounding of mpc_wall_secs
+        assert_eq!(cols[22], "3.20"); // total_secs
+        assert_eq!(cols[26], "4096"); // tunnel_bytes_sent
+    }
+
+    #[test]
+    fn deepest_phase_reason_prioritizes_latest_stage() {
+        let mut m = BenchMetrics::default();
+        assert_eq!(deepest_seller_phase_reason(&m), FailureReason::Timeout);
+        m.route_exchange_secs = Some(1.0);
+        assert_eq!(deepest_seller_phase_reason(&m), FailureReason::SynAck);
+        m.synack_secs = Some(1.0);
+        assert_eq!(deepest_seller_phase_reason(&m), FailureReason::Mpc);
+        m.mpc_wall_secs = Some(1.0);
+        assert_eq!(deepest_seller_phase_reason(&m), FailureReason::KeyDelivery);
+    }
+
+    #[test]
+    fn extract_winner_party_id_parses_seller_log_line() {
+        let lines = vec![
+            "some other line".to_string(),
+            "2026-01-01T00:00:00Z INFO Parsed winner party ID from MPC output: 4".to_string(),
+        ];
+        assert_eq!(extract_winner_party_id(&lines), Some(4));
+        assert_eq!(
+            extract_winner_party_id(&["no marker here".to_string()]),
+            None
+        );
+    }
+
+    #[test]
+    fn protocol_binary_name_maps_known_labels() {
+        assert_eq!(protocol_binary_name("mascot"), "mascot-party.x");
+        assert_eq!(protocol_binary_name("shamir"), "shamir-party.x");
+        assert_eq!(protocol_binary_name("ring"), "replicated-ring-party.x");
+        assert_eq!(protocol_binary_name("mascot-party.x"), "mascot-party.x");
+    }
+
+    #[test]
+    fn load_completed_iterations_skips_spawn_failures() {
+        let dir =
+            std::env::temp_dir().join(format!("bench-test-{}-{}", std::process::id(), line!()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("resume.csv");
+
+        let mut spawn_fail_row = TrialRow::new(&sample_meta(), &sample_cfg(), 20, 3, 0, "mascot");
+        spawn_fail_row.failure_reason = Some(FailureReason::Spawn.as_str().to_string());
+
+        let mut route_fail_row = TrialRow::new(&sample_meta(), &sample_cfg(), 20, 3, 1, "mascot");
+        route_fail_row.failure_reason = Some(FailureReason::RouteExchange.as_str().to_string());
+
+        let mut success_row = TrialRow::new(&sample_meta(), &sample_cfg(), 20, 3, 2, "mascot");
+        success_row.success = true;
+
+        let contents = format!(
+            "{CSV_HEADER}\n{}\n{}\n{}\n",
+            spawn_fail_row.to_csv_line(),
+            route_fail_row.to_csv_line(),
+            success_row.to_csv_line()
+        );
+        std::fs::write(&path, contents).unwrap();
+
+        let done = load_completed_iterations(&path, "mascot");
+        assert!(
+            !done.contains(&(20, 3, 0)),
+            "spawn failure should be retried"
+        );
+        assert!(
+            done.contains(&(20, 3, 1)),
+            "non-spawn failure should be skipped"
+        );
+        assert!(done.contains(&(20, 3, 2)), "success should be skipped");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
