@@ -844,12 +844,23 @@ async fn wait_for_outcome(
             Ok(Some(key)) => {
                 let now = Instant::now();
                 let success = key == expected_key;
+                // Key delivery can complete faster than this monitor's poll
+                // observes the seller's mpc_complete event. If the event is
+                // present in the seller's stderr but was never *observed*
+                // transitioning the stage machine, the verify/key phase was
+                // below poll resolution: record 0.0 rather than missing.
+                let verify_key_secs = mpc_complete_seen_at
+                    .map(|t0| now.saturating_duration_since(t0).as_secs_f64())
+                    .or_else(|| {
+                        parse_bench_lines(&participants[0].stderr_lines_snapshot())
+                            .mpc_wall_secs
+                            .map(|_| 0.0)
+                    });
                 return MonitorOutcome {
                     success,
                     failure_reason: (!success).then_some(FailureReason::Verification),
                     total_secs: now.saturating_duration_since(t_deadline).as_secs_f64(),
-                    verify_key_secs: mpc_complete_seen_at
-                        .map(|t0| now.saturating_duration_since(t0).as_secs_f64()),
+                    verify_key_secs,
                 };
             }
             Ok(None) => {}
