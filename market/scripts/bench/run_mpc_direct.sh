@@ -41,7 +41,9 @@ BENCH_OUT="${BENCH_OUT:-bench-results/direct_mpc.csv}"
 NETEM_DELAY_MS="${NETEM_DELAY_MS:-0}"
 
 # Machine + git commit metadata recorded in every CSV row (CSV v2 schema).
-BENCH_MACHINE="$(hostname -s 2>/dev/null || hostname)"
+# hostname(1) is absent on minimal systems; fall back to /etc/hostname, uname.
+BENCH_MACHINE="$( (hostname -s || cat /etc/hostname || uname -n) 2>/dev/null | head -1)"
+BENCH_MACHINE="${BENCH_MACHINE:-unknown}"
 BENCH_GIT_COMMIT="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 
 # Base port for the first iteration; each subsequent iteration adds 100.

@@ -1,0 +1,8 @@
+# Scratch outputs (smoke tests, sanity checks, stage logs) are not part of
+# the canonical dataset. Canonical files: direct_mpc.csv, veilid_auction.csv,
+# and archive/.
+logs/
+sanity_*.csv
+smoke_*.csv
+delta_*.csv
+*.tmp
