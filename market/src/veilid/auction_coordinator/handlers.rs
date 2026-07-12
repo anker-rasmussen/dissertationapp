@@ -1,5 +1,6 @@
 //! Auction message handlers for each `AuctionMessage` variant.
 
+use std::sync::Arc;
 use tracing::{debug, error, info, warn};
 use veilid_core::{PublicKey, RecordKey, RouteBlob};
 
@@ -113,24 +114,50 @@ impl AuctionCoordinator {
             return Ok(());
         };
         debug!("Responding to challenge with bid reveal (value: {bid_value})");
-        if let Err(e) = self
-            .send_bid_reveal_to_seller(&listing_key, bid_value, nonce)
-            .await
+        // Detached: this handler runs in the sequential update dispatcher and
+        // the send blocks on an app_call round trip. Sending inline deadlocks
+        // with the seller (whose own dispatcher is blocked sending us the
+        // decryption key) until both sides' RPC timeouts fire, adding a
+        // constant ~20s to every auction.
         {
-            error!("Failed responding to challenge for listing {listing_key}: {e}");
-            return Ok(());
+            let dht = self.dht.clone();
+            let mpc = Arc::clone(&self.mpc);
+            let signing_key = self.signing_key.clone();
+            let my_node_id = self.my_node_id.clone();
+            let listing_key = listing_key.clone();
+            tokio::spawn(async move {
+                if let Err(e) = Self::send_bid_reveal_to_seller(
+                    dht,
+                    mpc,
+                    signing_key,
+                    my_node_id,
+                    &listing_key,
+                    bid_value,
+                    nonce,
+                )
+                .await
+                {
+                    error!("Failed responding to challenge for listing {listing_key}: {e}");
+                }
+            });
         }
         Ok(())
     }
 
     /// Send a WinnerBidReveal to the seller via their MPC route.
+    ///
+    /// Associated function over cloned components so it can run detached
+    /// from the update dispatcher (see `handle_winner_decryption_request`).
     async fn send_bid_reveal_to_seller(
-        &self,
+        dht: super::super::dht::DHTOperations,
+        mpc: Arc<super::super::mpc_orchestrator::MpcOrchestrator>,
+        signing_key: ed25519_dalek::SigningKey,
+        my_node_id: PublicKey,
         listing_key: &RecordKey,
         bid_value: u64,
         nonce: [u8; 32],
     ) -> MarketResult<()> {
-        let listing_ops = super::super::listing_ops::ListingOperations::new(self.dht.clone());
+        let listing_ops = super::super::listing_ops::ListingOperations::new(dht);
         let seller_pubkey = match listing_ops.get_listing(listing_key).await {
             Ok(Some(listing)) => {
                 debug!("Resolved seller pubkey from listing for {listing_key}");
@@ -150,23 +177,22 @@ impl AuctionCoordinator {
 
         let message = AuctionMessage::winner_bid_reveal(
             listing_key.clone(),
-            self.my_node_id.clone(),
+            my_node_id,
             bid_value,
             nonce,
             now_unix(),
         );
 
-        let data = message.to_signed_bytes(&self.signing_key)?;
+        let data = message.to_signed_bytes(&signing_key)?;
 
-        self.mpc
-            .send_via_mpc_route(
-                listing_key,
-                &seller_pubkey,
-                data,
-                std::time::Duration::from_secs(config::WINNER_REVEAL_TIMEOUT_SECS),
-                "WinnerBidReveal",
-            )
-            .await
+        mpc.send_via_mpc_route(
+            listing_key,
+            &seller_pubkey,
+            data,
+            std::time::Duration::from_secs(config::WINNER_REVEAL_TIMEOUT_SECS),
+            "WinnerBidReveal",
+        )
+        .await
     }
 
     pub(super) async fn handle_decryption_hash_transfer(
@@ -384,20 +410,27 @@ impl AuctionCoordinator {
             // It is never published to the DHT (PublicListing omits it).
             match self.get_decryption_key(&listing_key).await {
                 Some(dec_key) => {
-                    if let Err(e) = self
-                        .mpc
-                        .send_decryption_hash(&listing_key, &winner, &dec_key)
-                        .await
-                    {
-                        error!("Failed to send decryption key to winner: {}", e);
-                    } else {
-                        self.mpc
-                            .set_auction_phase(
+                    // Detached: sending inline from the update dispatcher
+                    // deadlocks with the winner (whose dispatcher is blocked
+                    // awaiting this handler's app_call reply) until both RPC
+                    // timeouts fire (~20s per auction).
+                    let mpc = Arc::clone(&self.mpc);
+                    let listing_key = listing_key.clone();
+                    let winner = winner.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = mpc
+                            .send_decryption_hash(&listing_key, &winner, &dec_key)
+                            .await
+                        {
+                            error!("Failed to send decryption key to winner: {}", e);
+                        } else {
+                            mpc.set_auction_phase(
                                 &listing_key,
                                 super::super::mpc_orchestrator::AuctionPhase::Completed,
                             )
                             .await;
-                    }
+                        }
+                    });
                 }
                 None => {
                     warn!(
