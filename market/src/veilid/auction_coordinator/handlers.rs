@@ -113,7 +113,7 @@ impl AuctionCoordinator {
             );
             return Ok(());
         };
-        debug!("Responding to challenge with bid reveal (value: {bid_value})");
+        debug!("Responding to challenge for listing {listing_key} with bid reveal");
         // Detached: this handler runs in the sequential update dispatcher and
         // the send blocks on an app_call round trip. Sending inline deadlocks
         // with the seller (whose own dispatcher is blocked sending us the
