@@ -119,7 +119,7 @@ impl RegistryOperations {
         // Step 3: re-open with the deterministic key (no encryption key).
         let key = self.compute_master_registry_key();
         let _ = routing_context
-            .open_dht_record(key.clone(), Some(self.shared_keypair.clone()))
+            .open_dht_record(key.clone(), Some(self.shared_keypair.clone()), None)
             .await
             .map_err(|e| {
                 MarketError::Dht(format!(
@@ -166,7 +166,11 @@ impl RegistryOperations {
         let routing_context = self.dht.routing_context()?;
 
         match routing_context
-            .open_dht_record(expected_key.clone(), Some(self.shared_keypair.clone()))
+            .open_dht_record(
+                expected_key.clone(),
+                Some(self.shared_keypair.clone()),
+                None,
+            )
             .await
         {
             Ok(_) => {
@@ -251,7 +255,11 @@ impl RegistryOperations {
 
         let routing_context = self.dht.routing_context()?;
         let _ = routing_context
-            .open_dht_record(registry_key.clone(), Some(self.shared_keypair.clone()))
+            .open_dht_record(
+                registry_key.clone(),
+                Some(self.shared_keypair.clone()),
+                None,
+            )
             .await
             .map_err(|e| MarketError::Dht(format!("Failed to open registry record: {e}")))?;
 
@@ -448,7 +456,7 @@ impl RegistryOperations {
 
         let routing_context = self.dht.routing_context()?;
         let _ = routing_context
-            .open_dht_record(record.key.clone(), Some(record.owner.clone()))
+            .open_dht_record(record.key.clone(), Some(record.owner.clone()), None)
             .await
             .map_err(|e| MarketError::Dht(format!("Failed to open catalog record: {e}")))?;
 
@@ -504,7 +512,7 @@ impl RegistryOperations {
                 let key = key.clone();
                 let routing_context = self.dht.routing_context()?;
                 let _ = routing_context
-                    .open_dht_record(key.clone(), Some(self.shared_keypair.clone()))
+                    .open_dht_record(key.clone(), Some(self.shared_keypair.clone()), None)
                     .await
                     .map_err(|e| {
                         MarketError::Dht(format!("Failed to open registry record: {e}"))
@@ -551,7 +559,11 @@ impl RegistryOperations {
     ) -> MarketResult<SellerCatalog> {
         let routing_context = self.dht.routing_context()?;
         let _ = routing_context
-            .open_dht_record(catalog_key.clone(), None)
+            .open_dht_record(
+                catalog_key.clone(),
+                None,
+                crate::veilid::dht::read_only_open_options(),
+            )
             .await
             .map_err(|e| MarketError::Dht(format!("Failed to open catalog record: {e}")))?;
 

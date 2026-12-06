@@ -12,17 +12,19 @@ use parking_lot::RwLock;
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 use veilid_core::{
-    api_startup, VeilidAPI, VeilidConfig, VeilidConfigAddressType, VeilidConfigCapabilities,
-    VeilidConfigNetwork, VeilidConfigProtectedStore, VeilidConfigProtocol,
-    VeilidConfigRoutingTable, VeilidConfigTCP, VeilidConfigTableStore, VeilidConfigUDP,
-    VeilidConfigWS, VeilidUpdate, VEILID_CAPABILITY_SIGNAL, VEILID_CAPABILITY_VALIDATE_DIAL_INFO,
+    api_startup, AttachmentState, VeilidAPI, VeilidConfig, VeilidConfigAddressType,
+    VeilidConfigCapabilities, VeilidConfigNetwork, VeilidConfigProtectedStore,
+    VeilidConfigProtocol, VeilidConfigRoutingTable, VeilidConfigTCP, VeilidConfigTableStore,
+    VeilidConfigUDP, VeilidConfigWS, VeilidUpdate, VEILID_CAPABILITY_SIGNAL,
+    VEILID_CAPABILITY_VALIDATE_DIAL_INFO,
 };
 
 /// Snapshot of Veilid node connectivity: attachment status, peer count, and node IDs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NodeState {
     pub is_attached: bool,
-    pub attachment_state: String,
+    /// Attachment level; `Ord` from least to most attached since Veilid 0.5.8.
+    pub attachment_state: AttachmentState,
     pub peer_count: usize,
     pub node_ids: Vec<String>,
     /// Reliable peers in the routing table (from Attachment updates).
@@ -274,7 +276,7 @@ impl VeilidNode {
                     let median_latency_ms = attachment.median_latency.map(|d| d.as_u64() / 1000);
                     let mut s = state.write();
                     s.is_attached = attachment.state.is_attached();
-                    s.attachment_state = format!("{:?}", attachment.state);
+                    s.attachment_state = attachment.state;
                     s.reliable_peer_count = attachment.reliable_peer_count.as_u64();
                     s.estimated_network_size = attachment.estimated_network_size.as_u64();
                     s.median_latency_ms = median_latency_ms;
@@ -329,6 +331,12 @@ impl VeilidNode {
             .api
             .as_ref()
             .ok_or_else(|| MarketError::InvalidState("Veilid node not started".into()))?;
+        // Since Veilid 0.5.8, detach() on an already-detached node fails with
+        // "Not attached"; treat detaching as idempotent.
+        if api.get_state().await?.attachment.state.is_detached() {
+            debug!("Already detached from Veilid network");
+            return Ok(());
+        }
         debug!("Detaching from Veilid network...");
         api.detach().await?;
         debug!("Detached from network");

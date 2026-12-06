@@ -1,6 +1,8 @@
 use async_trait::async_trait;
 use tracing::{debug, info, warn};
-use veilid_core::{DHTSchema, KeyPair, RecordKey, VeilidAPI, CRYPTO_KIND_VLD0};
+use veilid_core::{
+    DHTSchema, KeyPair, OpenDHTRecordOptions, RecordKey, VeilidAPI, CRYPTO_KIND_VLD0,
+};
 
 use crate::config::DHT_SUBKEY_COUNT;
 use crate::error::{MarketError, MarketResult};
@@ -11,6 +13,19 @@ const MAX_DHT_VALUE_SIZE: usize = 32 * 1024;
 
 /// Bound on waiting for offline subkey writes to reach the network after a set.
 const FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Open options for records we only read (or are about to delete).
+///
+/// Since Veilid 0.5.8, re-opening a record already held locally queues a
+/// background check that the network still carries it ("rehydration"). That
+/// is the owner's job; a reader that opens, peeks and closes on every poll
+/// would just generate redundant network traffic.
+#[must_use]
+pub const fn read_only_open_options() -> Option<OpenDHTRecordOptions> {
+    Some(OpenDHTRecordOptions {
+        rehydrate: Some(false),
+    })
+}
 
 /// DHT operations wrapper for Veilid.
 ///
@@ -87,7 +102,7 @@ impl DHTOperations {
 
         // Open the record with owner keypair for write access
         let _ = routing_context
-            .open_dht_record(record.key.clone(), Some(record.owner.clone()))
+            .open_dht_record(record.key.clone(), Some(record.owner.clone()), None)
             .await
             .map_err(|e| MarketError::Dht(format!("Failed to open DHT record for writing: {e}")))?;
 
@@ -143,7 +158,7 @@ impl DHTOperations {
 
         // Open with owner keypair so both read and write see the same local state.
         let _ = routing_context
-            .open_dht_record(record.key.clone(), Some(record.owner.clone()))
+            .open_dht_record(record.key.clone(), Some(record.owner.clone()), None)
             .await
             .map_err(|e| {
                 MarketError::Dht(format!(
@@ -225,7 +240,7 @@ impl DHTOperations {
 
         // Open the record first
         let _ = routing_context
-            .open_dht_record(key.clone(), None)
+            .open_dht_record(key.clone(), None, read_only_open_options())
             .await
             .map_err(|e| MarketError::Dht(format!("Failed to open DHT record for reading: {e}")))?;
 
@@ -266,7 +281,7 @@ impl DHTOperations {
 
         // Open the record first
         let _ = routing_context
-            .open_dht_record(key.clone(), None)
+            .open_dht_record(key.clone(), None, read_only_open_options())
             .await
             .map_err(|e| {
                 MarketError::Dht(format!("Failed to open DHT record for deletion: {e}"))
