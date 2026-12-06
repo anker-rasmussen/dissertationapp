@@ -1,4 +1,9 @@
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
+
 use async_trait::async_trait;
+use parking_lot::Mutex;
+use tokio::sync::OwnedMutexGuard;
 use tracing::{debug, info, warn};
 use veilid_core::{
     DHTSchema, KeyPair, OpenDHTRecordOptions, RecordKey, VeilidAPI, CRYPTO_KIND_VLD0,
@@ -25,6 +30,23 @@ pub const fn read_only_open_options() -> Option<OpenDHTRecordOptions> {
     Some(OpenDHTRecordOptions {
         rehydrate: Some(false),
     })
+}
+
+/// Per-record leases, process-wide, serializing every open -> use -> close sequence.
+///
+/// Veilid's `open_dht_record`/`close_dht_record` are not reference counted, and
+/// AppCall handlers run concurrently (the dispatcher spawns them). Two tasks on one
+/// node touching the same record could therefore close it under each other's
+/// in-flight get/set ("record not open"), or re-open it with a different default
+/// writer mid-write. Holding the record's lease for the whole open..close span
+/// rules both out. Never take a lease while already holding one for the same key.
+static RECORD_LEASES: LazyLock<Mutex<HashMap<RecordKey, Arc<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Acquire the lease for `key`; hold the guard across open..close.
+pub async fn lease_record(key: &RecordKey) -> OwnedMutexGuard<()> {
+    let lock = RECORD_LEASES.lock().entry(key.clone()).or_default().clone();
+    lock.lock_owned().await
 }
 
 /// DHT operations wrapper for Veilid.
@@ -101,6 +123,7 @@ impl DHTOperations {
         let routing_context = self.routing_context()?;
 
         // Open the record with owner keypair for write access
+        let lease = lease_record(&record.key).await;
         let _ = routing_context
             .open_dht_record(record.key.clone(), Some(record.owner.clone()), None)
             .await
@@ -119,6 +142,7 @@ impl DHTOperations {
             .close_dht_record(record.key.clone())
             .await
             .map_err(|e| MarketError::Dht(format!("Failed to close DHT record: {e}")))?;
+        drop(lease);
 
         write_result?;
 
@@ -157,6 +181,7 @@ impl DHTOperations {
         let routing_context = self.routing_context()?;
 
         // Open with owner keypair so both read and write see the same local state.
+        let lease = lease_record(&record.key).await;
         let _ = routing_context
             .open_dht_record(record.key.clone(), Some(record.owner.clone()), None)
             .await
@@ -209,6 +234,7 @@ impl DHTOperations {
             .close_dht_record(record.key.clone())
             .await
             .map_err(|e| MarketError::Dht(format!("Failed to close DHT record after RMW: {e}")))?;
+        drop(lease);
 
         write_result?;
 
@@ -239,6 +265,7 @@ impl DHTOperations {
         let routing_context = self.routing_context()?;
 
         // Open the record first
+        let lease = lease_record(key).await;
         let _ = routing_context
             .open_dht_record(key.clone(), None, read_only_open_options())
             .await
@@ -257,6 +284,7 @@ impl DHTOperations {
             .close_dht_record(key.clone())
             .await
             .map_err(|e| MarketError::Dht(format!("Failed to close DHT record: {e}")))?;
+        drop(lease);
 
         let value_data = read_result?;
 
@@ -280,6 +308,7 @@ impl DHTOperations {
         let routing_context = self.routing_context()?;
 
         // Open the record first
+        let _lease = lease_record(key).await;
         let _ = routing_context
             .open_dht_record(key.clone(), None, read_only_open_options())
             .await

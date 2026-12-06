@@ -5,7 +5,7 @@ use veilid_core::{
     KeyPair, RecordKey, CRYPTO_KIND_VLD0,
 };
 
-use super::dht::{DHTOperations, OwnedDHTRecord};
+use super::dht::{lease_record, DHTOperations, OwnedDHTRecord};
 use super::registry_types::{
     CatalogEntry, MarketRegistry, RegistryEntry, RouteEntry, SellerCatalog, SellerEntry,
 };
@@ -118,6 +118,7 @@ impl RegistryOperations {
 
         // Step 3: re-open with the deterministic key (no encryption key).
         let key = self.compute_master_registry_key();
+        let _lease = lease_record(&key).await;
         let _ = routing_context
             .open_dht_record(key.clone(), Some(self.shared_keypair.clone()), None)
             .await
@@ -165,6 +166,7 @@ impl RegistryOperations {
         let expected_key = self.compute_master_registry_key();
         let routing_context = self.dht.routing_context()?;
 
+        let lease = lease_record(&expected_key).await;
         match routing_context
             .open_dht_record(
                 expected_key.clone(),
@@ -203,6 +205,8 @@ impl RegistryOperations {
                 debug!("Master registry not in local store, will create: {}", e);
             }
         }
+        // create_master_registry takes the same lease
+        drop(lease);
 
         self.create_master_registry().await
     }
@@ -254,6 +258,7 @@ impl RegistryOperations {
             .clone();
 
         let routing_context = self.dht.routing_context()?;
+        let _lease = lease_record(&registry_key).await;
         let _ = routing_context
             .open_dht_record(
                 registry_key.clone(),
@@ -455,6 +460,7 @@ impl RegistryOperations {
             .ok_or_else(|| MarketError::InvalidState("Seller catalog not created yet".into()))?;
 
         let routing_context = self.dht.routing_context()?;
+        let _lease = lease_record(&record.key).await;
         let _ = routing_context
             .open_dht_record(record.key.clone(), Some(record.owner.clone()), None)
             .await
@@ -511,6 +517,7 @@ impl RegistryOperations {
             if let Some(key) = &self.master_registry_key {
                 let key = key.clone();
                 let routing_context = self.dht.routing_context()?;
+                let lease = lease_record(&key).await;
                 let _ = routing_context
                     .open_dht_record(key.clone(), Some(self.shared_keypair.clone()), None)
                     .await
@@ -524,6 +531,7 @@ impl RegistryOperations {
                     .map_err(|e| MarketError::Dht(format!("Failed to get registry value: {e}")));
 
                 routing_context.close_dht_record(key).await.ok();
+                drop(lease);
 
                 let data = get_result?.map(|v| v.data().to_vec());
 
@@ -558,6 +566,7 @@ impl RegistryOperations {
         catalog_key: &RecordKey,
     ) -> MarketResult<SellerCatalog> {
         let routing_context = self.dht.routing_context()?;
+        let lease = lease_record(catalog_key).await;
         let _ = routing_context
             .open_dht_record(
                 catalog_key.clone(),
@@ -576,6 +585,7 @@ impl RegistryOperations {
             .close_dht_record(catalog_key.clone())
             .await
             .ok();
+        drop(lease);
 
         let data = get_result?.map(|v| v.data().to_vec());
 
