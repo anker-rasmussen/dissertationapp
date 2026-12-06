@@ -7,6 +7,7 @@ pub mod dht;
 pub mod process;
 pub mod random;
 pub mod time;
+pub mod veilid_api;
 
 pub use dht::{
     make_test_public_key, make_test_record_key, MockDht, MockDhtFailure, SharedDhtHandle,
@@ -15,3 +16,4 @@ pub use dht::{
 pub use process::SharedBidRegistry;
 pub use random::MockRandom;
 pub use time::MockTime;
+pub use veilid_api::{make_test_route_id, OfflineVeilid};

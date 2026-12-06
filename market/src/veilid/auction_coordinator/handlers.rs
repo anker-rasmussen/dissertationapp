@@ -505,13 +505,16 @@ impl AuctionCoordinator {
             let mut ops = self.registry_ops.lock().await;
             let existing = ops.master_registry_key();
             if existing.is_none() {
-                info!(
-                    "Received RegistryAnnouncement, setting master registry key: {}",
-                    registry_key
-                );
-                ops.set_master_registry_key(registry_key);
-                drop(ops);
-                true
+                if ops.set_master_registry_key(registry_key.clone()) {
+                    drop(ops);
+                    info!(
+                        "Received RegistryAnnouncement, set master registry key: {}",
+                        registry_key
+                    );
+                    true
+                } else {
+                    false
+                }
             } else if existing.as_ref() == Some(&registry_key) {
                 debug!("Received duplicate RegistryAnnouncement, ignoring");
                 false
@@ -560,5 +563,56 @@ impl AuctionCoordinator {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mocks::{make_test_public_key, make_test_record_key, OfflineVeilid};
+    use crate::veilid::bid_storage::BidStorage;
+    use crate::veilid::dht::DHTOperations;
+    use tokio_util::sync::CancellationToken;
+
+    pub(in crate::veilid::auction_coordinator) fn offline_coordinator(
+        veilid: &OfflineVeilid,
+    ) -> AuctionCoordinator {
+        AuctionCoordinator::new(
+            veilid.api.clone(),
+            DHTOperations::new(veilid.api.clone()),
+            make_test_public_key(1),
+            BidStorage::new(),
+            0,
+            "unit-test-network",
+            CancellationToken::new(),
+        )
+    }
+
+    #[tokio::test]
+    async fn registry_announcement_rejects_non_derived_key() {
+        let veilid = OfflineVeilid::start().await;
+        let coord = offline_coordinator(&veilid);
+
+        coord
+            .handle_registry_announcement(make_test_record_key(666))
+            .await
+            .unwrap();
+        assert_eq!(coord.registry_ops.lock().await.master_registry_key(), None);
+
+        let expected = coord
+            .registry_ops
+            .lock()
+            .await
+            .expected_master_registry_key();
+        coord
+            .handle_registry_announcement(expected.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            coord.registry_ops.lock().await.master_registry_key(),
+            Some(expected)
+        );
+        drop(coord);
+        veilid.shutdown().await;
     }
 }

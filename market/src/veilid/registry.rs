@@ -203,10 +203,31 @@ impl RegistryOperations {
         self.create_master_registry().await
     }
 
+    /// The only master registry key valid on this network (derived from the
+    /// network key, see [`Self::compute_master_registry_key`]).
+    pub fn expected_master_registry_key(&self) -> RecordKey {
+        self.compute_master_registry_key()
+    }
+
     /// Set the master registry key (received from a peer broadcast).
-    pub fn set_master_registry_key(&mut self, key: RecordKey) {
+    ///
+    /// The key is fully determined by the network key, so a peer-supplied key
+    /// is accepted only if it equals the locally derived one.  Anything else
+    /// would let the first peer to broadcast redirect this node's seller
+    /// registry (and the signing-key lookups built on it) to a record it
+    /// controls.  Returns `true` if the key was accepted.
+    pub fn set_master_registry_key(&mut self, key: RecordKey) -> bool {
+        let expected = self.compute_master_registry_key();
+        if key != expected {
+            warn!(
+                "Rejecting master registry key {} (expected derived key {})",
+                key, expected
+            );
+            return false;
+        }
         debug!("Set master registry key: {}", key);
         self.master_registry_key = Some(key);
+        true
     }
 
     /// Register a seller in the master registry via local-replica G-Set merge.
