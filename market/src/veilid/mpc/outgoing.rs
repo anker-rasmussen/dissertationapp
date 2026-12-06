@@ -329,6 +329,33 @@ impl MpcTunnelProxy {
         }
     }
 
+    /// Record a peer's replacement route (from a `RouteUpdate`) in every map
+    /// that routing consults.  `get_party_route` prefers the route manager's
+    /// live map, and the manager's dead-route handler re-imports from its
+    /// blob map, so updating only the tunnel's own snapshot left senders on
+    /// the dead route (and a later route death re-imported the old blob).
+    pub(super) async fn apply_route_update(&self, party_id: usize, route: RouteId, blob: Vec<u8>) {
+        self.inner
+            .party_routes
+            .lock()
+            .await
+            .insert(party_id, route.clone());
+        self.inner
+            .party_blobs
+            .lock()
+            .await
+            .insert(party_id, blob.clone());
+        let Some(pubkey) = self.inner.party_pubkeys.get(&party_id) else {
+            return;
+        };
+        if let Some(live) = &self.inner.live_routes {
+            live.lock().await.insert(pubkey.clone(), route);
+        }
+        if let Some(live_blobs) = &self.inner.live_blobs {
+            live_blobs.lock().await.insert(pubkey.clone(), blob);
+        }
+    }
+
     /// Get the current route for a party, preferring live routes from the
     /// route manager over the stale snapshot taken at tunnel proxy construction time.
     pub(super) async fn get_party_route(&self, party_id: usize) -> Option<RouteId> {

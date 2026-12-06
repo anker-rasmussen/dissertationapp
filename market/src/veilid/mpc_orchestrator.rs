@@ -76,6 +76,7 @@ struct MpcPartyState {
     party_signers: HashMap<usize, [u8; 32]>,
     party_blobs: HashMap<usize, Vec<u8>>,
     live_routes: Option<Arc<Mutex<HashMap<PublicKey, RouteId>>>>,
+    live_blobs: Option<Arc<Mutex<HashMap<PublicKey, Vec<u8>>>>>,
     party_pubkeys: HashMap<usize, PublicKey>,
 }
 
@@ -705,6 +706,7 @@ impl MpcOrchestrator {
             signing_key: self.signing_key.clone(),
             party_signers: maps.party_signers,
             live_routes: maps.live_routes,
+            live_blobs: maps.live_blobs,
             party_pubkeys: maps.party_pubkeys,
         });
         tunnel_proxy.run()?;
@@ -1254,14 +1256,17 @@ impl MpcOrchestrator {
 
         // Refresh imported route handles right before tunnel proxy use
         // to ensure 5-minute LRU cache is fresh.
-        let live_routes = {
+        let (live_routes, live_blobs) = {
             let managers = self.route_managers.lock().await;
             if let Some(mgr) = managers.get(listing_key) {
                 let mgr = mgr.lock().await;
                 mgr.refresh_routes().await;
-                Some(mgr.received_routes.clone())
+                (
+                    Some(mgr.received_routes.clone()),
+                    Some(mgr.received_blobs.clone()),
+                )
             } else {
-                None
+                (None, None)
             }
         };
 
@@ -1277,6 +1282,7 @@ impl MpcOrchestrator {
             party_signers,
             party_blobs,
             live_routes,
+            live_blobs,
             party_pubkeys,
         })
     }

@@ -31,7 +31,7 @@ pub struct MpcRouteManager {
     pub(crate) received_routes: Arc<Mutex<HashMap<PublicKey, RouteId>>>,
     /// Raw route blobs keyed by party pubkey, kept for re-import to refresh
     /// the 5-minute expiry timer before tunnel proxy use.
-    received_blobs: Arc<Mutex<HashMap<PublicKey, Vec<u8>>>>,
+    pub(crate) received_blobs: Arc<Mutex<HashMap<PublicKey, Vec<u8>>>>,
     /// Maps party pubkey → (num_parties, timestamp) for recency filtering.
     pub(crate) ready_parties: Arc<Mutex<HashMap<PublicKey, (u32, u64)>>>,
     /// Notifies the coordination loops in `mpc_orchestrator.rs`

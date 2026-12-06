@@ -187,6 +187,9 @@ pub(super) struct MpcTunnelProxyInner {
     pub(super) local_connect_mutex: Mutex<()>,
     /// Live route map from the MPC route manager, shared with the coordinator.
     pub(super) live_routes: Option<Arc<Mutex<HashMap<PublicKey, RouteId>>>>,
+    /// Live route blob map from the MPC route manager (re-imported by its
+    /// dead-remote-route handler); kept in sync on `RouteUpdate`.
+    pub(super) live_blobs: Option<Arc<Mutex<HashMap<PublicKey, Vec<u8>>>>>,
     /// Mapping from party_id → PublicKey for looking up live routes.
     pub(super) party_pubkeys: HashMap<usize, PublicKey>,
     /// Parties from which we've received a Ping during SYN/ACK.
@@ -225,6 +228,7 @@ pub struct MpcTunnelConfig {
     pub signing_key: SigningKey,
     pub party_signers: HashMap<usize, [u8; 32]>,
     pub live_routes: Option<Arc<Mutex<HashMap<PublicKey, RouteId>>>>,
+    pub live_blobs: Option<Arc<Mutex<HashMap<PublicKey, Vec<u8>>>>>,
     pub party_pubkeys: HashMap<usize, PublicKey>,
 }
 
@@ -268,6 +272,7 @@ impl MpcTunnelProxy {
                 cancel_token: CancellationToken::new(),
                 local_connect_mutex: Mutex::new(()),
                 live_routes: config.live_routes,
+                live_blobs: config.live_blobs,
                 party_pubkeys: config.party_pubkeys,
                 syn_ack_received: Mutex::new(std::collections::HashSet::new()),
                 syn_ack_notify: Notify::new(),
@@ -901,8 +906,44 @@ mod tests {
                 (1, peer.verifying_key().to_bytes()),
             ]),
             live_routes,
+            live_blobs: None,
             party_pubkeys,
         })
+    }
+
+    #[tokio::test]
+    async fn route_update_replaces_live_route_and_blob() {
+        use crate::mocks::{make_test_public_key, make_test_route_id};
+        let veilid = OfflineVeilid::start().await;
+        let peer_pk = make_test_public_key(2);
+        let old_route = make_test_route_id(1);
+        let new_route = make_test_route_id(2);
+        let live = Arc::new(Mutex::new(HashMap::from([(
+            peer_pk.clone(),
+            old_route.clone(),
+        )])));
+        let live_blobs = Arc::new(Mutex::new(HashMap::from([(peer_pk.clone(), vec![1u8])])));
+        let mut proxy = offline_proxy(
+            &veilid.api,
+            Some(live.clone()),
+            HashMap::from([(1, peer_pk.clone())]),
+        );
+        Arc::get_mut(&mut proxy.inner).unwrap().live_blobs = Some(live_blobs.clone());
+        assert_eq!(proxy.get_party_route(1).await, Some(old_route));
+
+        proxy
+            .apply_route_update(1, new_route.clone(), vec![2u8])
+            .await;
+
+        assert_eq!(proxy.get_party_route(1).await, Some(new_route.clone()));
+        assert_eq!(live.lock().await.get(&peer_pk), Some(&new_route));
+        assert_eq!(live_blobs.lock().await.get(&peer_pk), Some(&vec![2u8]));
+        assert_eq!(
+            proxy.inner.party_blobs.lock().await.get(&1),
+            Some(&vec![2u8])
+        );
+        drop(proxy);
+        veilid.shutdown().await;
     }
 
     #[tokio::test]

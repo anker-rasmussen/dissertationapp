@@ -148,16 +148,8 @@ impl MpcTunnelProxy {
                     .import_remote_private_route(route_blob.clone())
                 {
                     Ok(new_route) => {
-                        self.inner
-                            .party_routes
-                            .lock()
-                            .await
-                            .insert(source_party_id, new_route.clone());
-                        self.inner
-                            .party_blobs
-                            .lock()
-                            .await
-                            .insert(source_party_id, route_blob);
+                        self.apply_route_update(source_party_id, new_route.clone(), route_blob)
+                            .await;
                         info!(
                             "Updated route for Party {} to {}",
                             source_party_id, new_route
