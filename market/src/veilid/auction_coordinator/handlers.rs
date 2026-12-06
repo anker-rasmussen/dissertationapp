@@ -429,10 +429,57 @@ impl AuctionCoordinator {
                 "Master registry key not yet known, buffering SellerRegistration from {}",
                 seller_pubkey
             );
-            let mut pending = self.pending_seller_registrations.lock().await;
-            pending.push((seller_pubkey, catalog_key, signing_hex));
+            self.buffer_seller_registration((seller_pubkey, catalog_key, signing_hex))
+                .await;
         }
         Ok(())
+    }
+
+    /// Buffer a SellerRegistration until the master registry key is known.
+    ///
+    /// The caller saw no key, but a concurrent RegistryAnnouncement may have
+    /// set it and drained the buffer before our push (handlers run on
+    /// spawned tasks).  The announcement sets the key *before* draining, so
+    /// re-checking after the push and replaying closes the window.
+    pub(super) async fn buffer_seller_registration(&self, entry: (PublicKey, RecordKey, String)) {
+        self.pending_seller_registrations.lock().await.push(entry);
+        let has_registry = self
+            .registry_ops
+            .lock()
+            .await
+            .master_registry_key()
+            .is_some();
+        if has_registry {
+            self.replay_pending_seller_registrations().await;
+        }
+    }
+
+    /// Drain buffered SellerRegistrations into the master registry.
+    async fn replay_pending_seller_registrations(&self) {
+        let pending = {
+            let mut buf = self.pending_seller_registrations.lock().await;
+            std::mem::take(&mut *buf)
+        };
+        if pending.is_empty() {
+            return;
+        }
+        info!("Replaying {} buffered SellerRegistrations", pending.len());
+        for (seller_pubkey, catalog_key, signing_hex) in pending {
+            let mut ops = self.registry_ops.lock().await;
+            if let Err(e) = ops
+                .register_seller(
+                    &seller_pubkey.to_string(),
+                    &catalog_key.to_string(),
+                    &signing_hex,
+                )
+                .await
+            {
+                warn!(
+                    "Failed to register buffered seller {}: {}",
+                    seller_pubkey, e
+                );
+            }
+        }
     }
 
     pub(super) async fn handle_registry_announcement(
@@ -477,29 +524,7 @@ impl AuctionCoordinator {
 
         // Phase 2: drain pending registrations and replay (locks acquired separately)
         if should_replay {
-            let pending = {
-                let mut buf = self.pending_seller_registrations.lock().await;
-                std::mem::take(&mut *buf)
-            };
-            if !pending.is_empty() {
-                info!("Replaying {} buffered SellerRegistrations", pending.len());
-                for (seller_pubkey, catalog_key, signing_hex) in pending {
-                    let mut ops = self.registry_ops.lock().await;
-                    if let Err(e) = ops
-                        .register_seller(
-                            &seller_pubkey.to_string(),
-                            &catalog_key.to_string(),
-                            &signing_hex,
-                        )
-                        .await
-                    {
-                        warn!(
-                            "Failed to register buffered seller {}: {}",
-                            seller_pubkey, e
-                        );
-                    }
-                }
-            }
+            self.replay_pending_seller_registrations().await;
         }
         Ok(())
     }
@@ -525,6 +550,68 @@ mod tests {
             "unit-test-network",
             CancellationToken::new(),
         )
+    }
+
+    #[tokio::test]
+    async fn seller_registration_buffered_after_drain_is_replayed() {
+        let veilid = OfflineVeilid::start().await;
+        let coord = offline_coordinator(&veilid);
+        // Registration saw no key; meanwhile the announcement set the key and
+        // drained the (still empty) buffer.  Our late push must not strand.
+        let expected = coord
+            .registry_ops
+            .lock()
+            .await
+            .expected_master_registry_key();
+        coord.handle_registry_announcement(expected).await.unwrap();
+        coord
+            .buffer_seller_registration((
+                make_test_public_key(5),
+                make_test_record_key(5),
+                "00".repeat(32),
+            ))
+            .await;
+        assert!(coord.pending_seller_registrations.lock().await.is_empty());
+        drop(coord);
+        veilid.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mpc_signal_buffered_after_watch_drain_is_replayed() {
+        let veilid = OfflineVeilid::start().await;
+        let coord = offline_coordinator(&veilid);
+        let listing = make_test_record_key(7);
+        let party = make_test_public_key(8);
+        // Handler saw no route manager; meanwhile watch_listing created it
+        // and drained the buffer.  The late-buffered signal must be applied.
+        coord.mpc.ensure_route_manager(&listing).await;
+        coord
+            .buffer_mpc_signal(
+                listing.clone(),
+                BufferedMpcSignal::Ready {
+                    party_pubkey: party.clone(),
+                    num_parties: 3,
+                    timestamp: now_unix(),
+                    received_at: now_unix(),
+                },
+            )
+            .await;
+        let manager = coord
+            .mpc
+            .route_managers()
+            .lock()
+            .await
+            .get(&listing)
+            .cloned();
+        let ready = manager.unwrap().lock().await.ready_parties.clone();
+        assert_eq!(ready.lock().await.get(&party).map(|e| e.0), Some(3));
+        assert!(!coord
+            .buffered_mpc_signals
+            .lock()
+            .await
+            .contains_key(&listing));
+        drop(coord);
+        veilid.shutdown().await;
     }
 
     #[tokio::test]

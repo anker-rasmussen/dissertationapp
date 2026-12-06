@@ -322,18 +322,34 @@ impl AuctionCoordinator {
 
     /// Push a signal into the per-listing buffer, evicting the oldest entry
     /// if the cap is reached.
+    ///
+    /// Callers buffer after seeing no route manager, but `watch_listing` may
+    /// have created the manager and drained the buffer in between (handlers
+    /// run on spawned tasks).  Re-check after the push and replay so the
+    /// signal is not stranded until the TTL expires.
     #[allow(clippy::significant_drop_tightening)]
     pub(super) async fn buffer_mpc_signal(
         &self,
         listing_key: RecordKey,
         signal: BufferedMpcSignal,
     ) {
-        let mut buf = self.buffered_mpc_signals.lock().await;
-        let entry = buf.entry(listing_key).or_default();
-        if entry.len() >= MPC_SIGNAL_BUFFER_CAP {
-            entry.pop_front();
+        {
+            let mut buf = self.buffered_mpc_signals.lock().await;
+            let entry = buf.entry(listing_key.clone()).or_default();
+            if entry.len() >= MPC_SIGNAL_BUFFER_CAP {
+                entry.pop_front();
+            }
+            entry.push_back(signal);
         }
-        entry.push_back(signal);
+        let watched = self
+            .mpc
+            .route_managers()
+            .lock()
+            .await
+            .contains_key(&listing_key);
+        if watched {
+            self.replay_buffered_mpc_signals(&listing_key).await;
+        }
     }
 
     /// Watch a listing for deadline (if we're a bidder)
@@ -342,17 +358,20 @@ impl AuctionCoordinator {
         let key = listing.key.clone();
         self.logic.watch_listing(listing).await;
         self.mpc.ensure_route_manager(&key).await;
+        self.replay_buffered_mpc_signals(&key).await;
+    }
 
-        // Replay any MPC signals that arrived before the route manager existed.
+    /// Replay any MPC signals that arrived before the route manager existed.
+    async fn replay_buffered_mpc_signals(&self, key: &RecordKey) {
         let signals = {
             let mut buf = self.buffered_mpc_signals.lock().await;
-            buf.remove(&key).unwrap_or_default()
+            buf.remove(key).unwrap_or_default()
         };
         if !signals.is_empty() {
             let now = now_unix();
             let manager = {
                 let managers = self.mpc.route_managers().lock().await;
-                managers.get(&key).cloned()
+                managers.get(key).cloned()
             };
             if let Some(manager) = manager {
                 let mut replayed = 0usize;
