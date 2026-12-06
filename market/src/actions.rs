@@ -6,8 +6,8 @@
 use crate::error::{MarketError, MarketResult};
 use crate::shared_state::SharedAppState;
 use crate::{
-    encrypt_content, generate_key, Bid, BidOperations, BidRecord, CatalogEntry, DHTOperations,
-    DhtStore, Listing, ListingOperations, PublicListing,
+    encrypt_content, generate_key, validate_bid_amount, Bid, BidOperations, BidRecord,
+    CatalogEntry, DHTOperations, DhtStore, Listing, ListingOperations, PublicListing,
 };
 use tracing::{debug, info, warn};
 use veilid_core::RecordKey;
@@ -35,6 +35,8 @@ pub async fn create_and_publish_listing(
     let duration: u64 = duration_str
         .parse()
         .map_err(|e| MarketError::Validation(format!("Invalid duration '{duration_str}': {e}")))?;
+    // Validate before any DHT writes so a bad reserve leaves no orphan record.
+    validate_bid_amount("reserve price", reserve_price)?;
 
     // Generate encryption key and encrypt content
     let key = generate_key();
@@ -166,6 +168,8 @@ pub async fn submit_bid(
     listing_key: &str,
     amount: u64,
 ) -> MarketResult<String> {
+    validate_bid_amount("bid amount", amount)?;
+
     // Get bidder's public key
     let node_state = state.get_node_state();
     let bidder_str = node_state

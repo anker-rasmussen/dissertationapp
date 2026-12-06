@@ -125,6 +125,10 @@ pub(crate) async fn spawn_mpc_party(
     base_port: u16,
     timeout_secs: u64,
 ) -> MarketResult<std::process::Output> {
+    // Defence in depth: auction_n.mpc compares at 16 bits, so an out-of-range
+    // input would yield a silently wrong winner. Refuse before spawning.
+    crate::marketplace::validate_bid_amount("MPC input", bid_value)?;
+
     let protocol_binary = resolve_protocol(num_parties);
 
     info!(
@@ -446,6 +450,27 @@ impl Drop for MpcCleanupGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn test_spawn_mpc_party_rejects_out_of_range_bid() {
+        for bad in [0, crate::config::MAX_BID + 1] {
+            // Directory does not exist: validation must fail before any spawn.
+            let result = spawn_mpc_party(
+                "/nonexistent-mp-spdz",
+                1,
+                3,
+                std::path::Path::new("HOSTS"),
+                bad,
+                0,
+                1,
+            )
+            .await;
+            assert!(
+                matches!(result, Err(MarketError::Validation(_))),
+                "bid {bad} must be rejected before spawning MP-SPDZ"
+            );
+        }
+    }
 
     #[test]
     fn test_parse_seller_output_valid() {

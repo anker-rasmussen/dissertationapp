@@ -43,7 +43,9 @@ pub use error::{MarketError, MarketResult};
 pub mod mocks;
 
 pub use crypto::{decrypt_content, encrypt_content, generate_key, ContentKey, ContentNonce};
-pub use marketplace::{Bid, BidIndex, BidRecord, Listing, ListingStatus, PublicListing};
+pub use marketplace::{
+    validate_bid_amount, Bid, BidIndex, BidRecord, Listing, ListingStatus, PublicListing,
+};
 pub use traits::{DhtStore, TimeProvider};
 pub use veilid::auction_coordinator::AuctionCoordinator;
 pub use veilid::bid_ops::BidOperations;

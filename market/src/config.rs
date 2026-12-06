@@ -85,6 +85,14 @@ pub const DEFAULT_MPC_EXECUTION_TIMEOUT_SECS: u64 = 3600;
 /// Override via `MPC_PROTOCOL` env var for alternative protocols.
 pub const DEFAULT_MPC_PROTOCOL: &str = "mascot-party.x";
 
+/// Largest bid / reserve price the MPC auction compares correctly (2^15 - 1).
+///
+/// Tied to `program.set_bit_length(16)` in MP-SPDZ
+/// `Programs/Source/auction_n.mpc`: MP-SPDZ secret comparisons are only
+/// correct for signed 16-bit inputs, so any value >= 2^15 can silently produce
+/// the wrong winner. Change this together with that bit length.
+pub const MAX_BID: u64 = (1 << 15) - 1;
+
 // --- MPC Orchestrator ---
 
 /// Delay before first route collection check (allows late parties to publish).

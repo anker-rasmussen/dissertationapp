@@ -6,8 +6,24 @@
 use serde::{Deserialize, Serialize};
 use veilid_core::{PublicKey, RecordKey};
 
-use crate::config::now_unix;
+use crate::config::{now_unix, MAX_BID};
+use crate::error::{MarketError, MarketResult};
 use crate::traits::{RandomSource, TimeProvider};
+
+/// Validate a bid amount or reserve price (`what` names it in the error).
+///
+/// Amounts must be in `1..=MAX_BID`: zero is rejected (it would trip the
+/// `Bid` constructor's invariant) and values above [`MAX_BID`] overflow the
+/// 16-bit comparison of the MP-SPDZ `auction_n` program.
+pub fn validate_bid_amount(what: &str, amount: u64) -> MarketResult<()> {
+    if amount == 0 || amount > MAX_BID {
+        return Err(MarketError::Validation(format!(
+            "{what} {amount} out of range: must be between 1 and {MAX_BID} \
+             (MPC compares 16-bit values)"
+        )));
+    }
+    Ok(())
+}
 
 /// A sealed bid for an auction listing
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -232,6 +248,22 @@ mod tests {
         assert_eq!(original.commitment, restored.commitment);
         // reveal_nonce is skip_serializing, so it must be None after a round-trip
         assert_eq!(restored.reveal_nonce, None);
+    }
+
+    #[test]
+    fn test_validate_bid_amount_bounds() {
+        assert!(validate_bid_amount("bid", 1).is_ok());
+        assert!(validate_bid_amount("bid", MAX_BID).is_ok());
+        assert_eq!(MAX_BID, 32767);
+        for bad in [0, MAX_BID + 1, 1 << 15, 1 << 16, u64::MAX] {
+            assert!(
+                matches!(
+                    validate_bid_amount("bid", bad),
+                    Err(MarketError::Validation(_))
+                ),
+                "{bad} should be rejected"
+            );
+        }
     }
 
     #[test]

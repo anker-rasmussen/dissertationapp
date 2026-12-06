@@ -6,6 +6,6 @@ pub mod bid;
 pub mod bid_record;
 pub mod listing;
 
-pub use bid::Bid;
+pub use bid::{validate_bid_amount, Bid};
 pub use bid_record::{BidIndex, BidRecord};
 pub use listing::{Listing, ListingStatus, PublicListing};
