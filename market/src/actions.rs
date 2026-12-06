@@ -6,7 +6,7 @@
 use crate::error::{MarketError, MarketResult};
 use crate::shared_state::SharedAppState;
 use crate::{
-    encrypt_content, generate_key, validate_bid_amount, Bid, BidOperations, BidRecord,
+    encrypt_content, generate_key, validate_bid_amount, Bid, BidOperations, BidRecord, BidStorage,
     CatalogEntry, DHTOperations, DhtStore, Listing, ListingOperations, PublicListing,
 };
 use tracing::{debug, info, warn};
@@ -180,6 +180,18 @@ pub async fn submit_bid(
 
     let listing_record_key = RecordKey::try_from(listing_key)?;
 
+    // One bid per node per listing: a second bid would overwrite the local
+    // value/nonce while peers and the DHT registry keep the first BidRecord,
+    // breaking commitment verification. Fail fast before any DHT work.
+    if state
+        .bid_storage
+        .get_bid_key(&listing_record_key)
+        .await
+        .is_some()
+    {
+        return Err(BidStorage::already_bid_error(&listing_record_key));
+    }
+
     // Create the bid with commitment
     let bid = Bid::new(listing_record_key.clone(), bidder.clone(), amount);
 
@@ -189,14 +201,9 @@ pub async fn submit_bid(
         hex::encode(&bid.commitment[..8])
     );
 
-    // Store bid value locally for later reveal
-    if let Some(nonce) = bid.reveal_nonce {
-        state
-            .bid_storage
-            .store_bid(&listing_record_key, amount, nonce)
-            .await;
-        debug!("Stored bid value locally for MPC execution");
-    }
+    let nonce = bid
+        .reveal_nonce
+        .ok_or_else(|| MarketError::InvalidState("Bid has no reveal nonce".into()))?;
 
     // Create BidRecord and publish to DHT
     let bid_ops = BidOperations::new(dht.clone());
@@ -215,25 +222,25 @@ pub async fn submit_bid(
     };
     let bid_record_own = bid_ops.publish_bid(bid_record.clone()).await?;
 
-    // Retain the owner keypair so we can write MPC route blobs to this
-    // bid record's subkey 1 during DHT-backed route exchange.
-    state
-        .bid_storage
-        .store_bid_owner(&listing_record_key, bid_record_own.owner.clone())
-        .await;
-
     // Update bid_key with the actual DHT record key
     bid_record.bid_key = bid_record_own.key.clone();
     // Re-write finalized BidRecord so persisted data carries the real bid_key.
     dht.set_value(&bid_record_own, bid_record.to_cbor()?)
         .await?;
 
-    // Store bid_key in local storage
+    // Atomically commit value/nonce + bid_key locally (refuses a concurrent
+    // second bid that raced past the early check above).
     state
         .bid_storage
-        .store_bid_key(&listing_record_key, &bid_record.bid_key)
+        .commit_bid(&listing_record_key, amount, nonce, &bid_record.bid_key)
+        .await?;
+    // Retain the owner keypair so we can write MPC route blobs to this
+    // bid record's subkey 1 during DHT-backed route exchange.
+    state
+        .bid_storage
+        .store_bid_owner(&listing_record_key, bid_record_own.owner.clone())
         .await;
-    debug!("Stored bid key locally for MPC coordination");
+    debug!("Committed bid value and key locally for MPC coordination");
 
     // Broadcast bid announcement
     if let Some(coordinator) = state.coordinator() {
