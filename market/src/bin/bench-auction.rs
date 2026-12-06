@@ -692,6 +692,8 @@ struct BenchMetrics {
     tunnel_bytes_sent: Option<u64>,
     tunnel_bytes_recv: Option<u64>,
     app_calls_sent: Option<u64>,
+    /// A `mpc_failed` event was seen (MP-SPDZ exited non-zero / errored).
+    mpc_failed: bool,
 }
 
 fn parse_bench_lines(lines: &[String]) -> BenchMetrics {
@@ -721,6 +723,7 @@ fn parse_bench_lines(lines: &[String]) -> BenchMetrics {
                 m.tunnel_bytes_recv = v["tunnel_bytes_recv"].as_u64();
                 m.app_calls_sent = v["app_calls_sent"].as_u64();
             }
+            Some("mpc_failed") => m.mpc_failed = true,
             _ => {}
         }
     }
@@ -785,7 +788,9 @@ impl FailureReason {
 /// classifying an inconclusive failure (winner process died, or the
 /// mpc-stage deadline elapsed and we need to tell synack vs mpc apart).
 fn deepest_seller_phase_reason(m: &BenchMetrics) -> FailureReason {
-    if m.mpc_wall_secs.is_some() {
+    if m.mpc_failed {
+        FailureReason::Mpc
+    } else if m.mpc_wall_secs.is_some() {
         FailureReason::KeyDelivery
     } else if m.synack_secs.is_some() || m.compile_secs.is_some() {
         FailureReason::Mpc
@@ -884,6 +889,16 @@ async fn wait_for_outcome(
 
         let seller_metrics = parse_bench_lines(&participants[0].stderr_lines_snapshot());
         let now = Instant::now();
+
+        // Fail fast: the seller's MP-SPDZ run errored, no key will follow.
+        if seller_metrics.mpc_failed {
+            return MonitorOutcome {
+                success: false,
+                failure_reason: Some(FailureReason::Mpc),
+                total_secs: now.saturating_duration_since(t_deadline).as_secs_f64(),
+                verify_key_secs: None,
+            };
+        }
 
         match stage {
             Stage::RouteExchange => {
@@ -1871,6 +1886,36 @@ mod tests {
         assert_eq!(deepest_seller_phase_reason(&m), FailureReason::Mpc);
         m.mpc_wall_secs = Some(1.0);
         assert_eq!(deepest_seller_phase_reason(&m), FailureReason::KeyDelivery);
+    }
+
+    #[test]
+    fn mpc_failed_event_attributes_failure_to_mpc() {
+        let lines = vec![
+            r#"INFO BENCH: {"event":"phase","name":"compile","secs":0.10}"#.to_string(),
+            r#"INFO BENCH: {"event":"mpc_failed","party_id":0,"mpc_wall_secs":3.00}"#.to_string(),
+        ];
+        let m = parse_bench_lines(&lines);
+        assert!(m.mpc_failed);
+        assert!(m.mpc_wall_secs.is_none(), "no mpc_complete was emitted");
+        assert_eq!(deepest_seller_phase_reason(&m), FailureReason::Mpc);
+    }
+
+    #[test]
+    fn mpc_complete_null_metrics_become_empty_csv_cells() {
+        let lines = vec![
+            r#"BENCH: {"event":"mpc_complete","party_id":0,"mpc_wall_secs":4.00,"mpc_self_secs":null,"data_sent_mb":null,"rounds":null,"global_data_mb":null,"tunnel_bytes_sent":1,"tunnel_bytes_recv":2,"app_calls_sent":3,"app_calls_recv":4}"#.to_string(),
+        ];
+        let m = parse_bench_lines(&lines);
+        assert_eq!(m.mpc_wall_secs, Some(4.0));
+        assert!(m.mpc_self_secs.is_none() && m.rounds.is_none() && m.data_sent_mb.is_none());
+
+        let mut row = TrialRow::new(&sample_meta(), &sample_cfg(), 20, 3, 0, "mascot");
+        row.mpc_self_secs = m.mpc_self_secs;
+        row.rounds = m.rounds;
+        let line = row.to_csv_line();
+        let cols: Vec<&str> = line.split(',').collect();
+        assert_eq!(cols[20], ""); // mpc_self_secs
+        assert_eq!(cols[24], ""); // rounds
     }
 
     #[test]
