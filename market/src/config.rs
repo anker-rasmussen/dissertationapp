@@ -79,6 +79,12 @@ pub const DEFAULT_UPDATE_CHANNEL_CAPACITY: usize = 4096;
 /// Default timeout for MPC execution.
 pub const DEFAULT_MPC_EXECUTION_TIMEOUT_SECS: u64 = 3600;
 
+/// Slow-AppCall-handler warning threshold (receipt to reply).
+///
+/// Peers performing nested app_calls block on our reply, so a slow handler
+/// shows up remotely as an apparent network timeout.
+pub const APP_CALL_SLOW_HANDLER_WARN_MS: u64 = 1_000;
+
 /// Default MPC protocol binary name.
 ///
 /// MASCOT: dishonest majority, malicious security, N >= 2 parties.

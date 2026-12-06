@@ -845,7 +845,19 @@ impl AuctionCoordinator {
                 let this = Arc::clone(self);
                 tokio::spawn(async move {
                     let call_id = call.id();
-                    match this.process_app_call(call.message().to_vec()).await {
+                    let received_at = std::time::Instant::now();
+                    let result = this.process_app_call(call.message().to_vec()).await;
+                    // A handler that holds its reply for seconds stalls the peer's
+                    // nested app_call chain (the 2026-07 dispatcher bug presented as
+                    // "network timeouts"). Make that delay visible on the receiving side.
+                    let handler_ms = received_at.elapsed().as_millis();
+                    if handler_ms >= u128::from(crate::config::APP_CALL_SLOW_HANDLER_WARN_MS) {
+                        warn!(
+                            handler_ms,
+                            "slow AppCall handler: reply delayed {handler_ms} ms after receipt"
+                        );
+                    }
+                    match result {
                         Ok(response) => {
                             if let Err(e) = this.api.app_call_reply(call_id, response).await {
                                 tracing::error!("app_call_reply error: {}", e);
