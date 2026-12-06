@@ -524,17 +524,51 @@ impl MpcTunnelProxy {
             self.inner.party_id
         );
         self.inner.cancel_token.cancel();
+        // Called from a synchronous Drop guard, so try the locks first.  If
+        // an in-flight handler holds one, finish the job asynchronously
+        // instead of silently leaving session writers (and their TCP
+        // halves) alive.
+        let mut all_cleared = true;
         if let Ok(mut sessions) = self.inner.sessions.try_lock() {
             sessions.clear();
+        } else {
+            all_cleared = false;
         }
         if let Ok(mut pending) = self.inner.pending_data.try_lock() {
             pending.clear();
+        } else {
+            all_cleared = false;
         }
         if let Ok(mut recv_state) = self.inner.recv_state.try_lock() {
             recv_state.clear();
+        } else {
+            all_cleared = false;
         }
         if let Ok(mut send_seqs) = self.inner.send_seqs.try_lock() {
             send_seqs.clear();
+        } else {
+            all_cleared = false;
+        }
+        if all_cleared {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            warn!(
+                "MPC tunnel cleanup for Party {}: state lock busy, finishing asynchronously",
+                self.inner.party_id
+            );
+            let proxy = self.clone();
+            handle.spawn(async move {
+                proxy.inner.sessions.lock().await.clear();
+                proxy.inner.pending_data.lock().await.clear();
+                proxy.inner.recv_state.lock().await.clear();
+                proxy.inner.send_seqs.lock().await.clear();
+            });
+        } else {
+            error!(
+                "MPC tunnel cleanup for Party {}: state lock busy and no runtime - sessions NOT cleared",
+                self.inner.party_id
+            );
         }
     }
 
@@ -869,6 +903,31 @@ mod tests {
             live_routes,
             party_pubkeys,
         })
+    }
+
+    #[tokio::test]
+    async fn cleanup_clears_sessions_even_when_lock_is_busy() {
+        let veilid = OfflineVeilid::start().await;
+        let proxy = offline_proxy(&veilid.api, None, HashMap::new());
+        let (tx, _rx) = mpsc::channel(1);
+        proxy.inner.sessions.lock().await.insert((1, 0), tx);
+        proxy.inner.send_seqs.lock().await.insert((1, 0), 5);
+
+        let busy = proxy.inner.sessions.lock().await;
+        proxy.cleanup();
+        assert!(proxy.inner.cancel_token.is_cancelled());
+        assert!(proxy.inner.send_seqs.lock().await.is_empty());
+        drop(busy);
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !proxy.inner.sessions.lock().await.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("sessions cleared once the busy lock is released");
+        drop(proxy);
+        veilid.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
