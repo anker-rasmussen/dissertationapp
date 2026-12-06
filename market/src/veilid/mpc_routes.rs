@@ -19,6 +19,10 @@ use crate::error::{MarketError, MarketResult};
 /// exchanges route blobs with peers, and tracks readiness signals. Routes are
 /// self-imported after creation (required by Veilid for deliverability) and
 /// re-imported before tunnel proxy use to refresh the 5-minute expiry timer.
+///
+/// `Clone` exists only for [`Self::snapshot`]; clones share the route and
+/// readiness maps but carry a frozen copy of the own-route fields.
+#[derive(Clone)]
 pub struct MpcRouteManager {
     api: VeilidAPI,
     party_id: usize,
@@ -67,6 +71,20 @@ impl MpcRouteManager {
     /// (see `event_notify` field docs).
     pub fn event_notify(&self) -> Arc<Notify> {
         self.event_notify.clone()
+    }
+
+    /// Detached copy for network sends (route announcements, `MpcReady`).
+    ///
+    /// Peers' dispatch of our messages needs *their* route-manager lock, and
+    /// our incoming handlers need ours; holding ours across an `app_call`
+    /// round-trip therefore stalls both nodes until the RPC timeout.  Take a
+    /// snapshot under the lock, drop the lock, then send.  The snapshot
+    /// shares the received-route / ready maps, so acks it registers are
+    /// visible to the real manager; it must not be used to create, refresh
+    /// or release the own route.
+    #[must_use]
+    pub fn snapshot(&self) -> Self {
+        self.clone()
     }
 
     /// Create a private route for this party
@@ -445,7 +463,6 @@ impl MpcRouteManager {
     /// (potentially stale), this sends through the MPC routes collected
     /// during Phase 1 and are known-good since route collection
     /// succeeded.
-    #[allow(clippy::significant_drop_tightening)]
     pub async fn send_ready_via_mpc_routes(
         &self,
         listing_key: &RecordKey,
@@ -471,12 +488,18 @@ impl MpcRouteManager {
                 sequencing: Sequencing::PreferOrdered,
             }))?;
 
-        let routes = self.received_routes.lock().await;
+        // Snapshot: never hold received_routes across app_call round-trips
+        // (incoming route announcements need it).
+        let routes: Vec<(PublicKey, RouteId)> = self
+            .received_routes
+            .lock()
+            .await
+            .iter()
+            .filter(|(pubkey, _)| *pubkey != my_pubkey)
+            .map(|(pubkey, route_id)| (pubkey.clone(), route_id.clone()))
+            .collect();
         let mut sent = 0usize;
-        for (pubkey, route_id) in routes.iter() {
-            if pubkey == my_pubkey {
-                continue; // Don't send to self
-            }
+        for (pubkey, route_id) in &routes {
             match routing_context
                 .app_call(Target::RouteId(route_id.clone()), data.clone())
                 .await
@@ -715,5 +738,35 @@ impl MpcRouteManager {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+    use crate::mocks::{make_test_public_key, OfflineVeilid};
+
+    #[tokio::test]
+    async fn snapshot_shares_ready_and_route_maps_without_the_lock() {
+        let veilid = OfflineVeilid::start().await;
+        let manager = Arc::new(Mutex::new(MpcRouteManager::new(veilid.api.clone(), 0)));
+
+        // Network senders work on a snapshot taken under a short lock...
+        let snapshot = manager.lock().await.snapshot();
+        // ...so a peer's handler can still take the manager lock meanwhile.
+        let guard = manager.try_lock().expect("lock free while snapshot sends");
+        drop(guard);
+
+        // Acks registered through the snapshot are visible to the manager.
+        let peer = make_test_public_key(4);
+        assert!(snapshot.register_ready(peer.clone(), 3, 1).await);
+        let mgr = manager.lock().await;
+        assert_eq!(mgr.ready_count().await, 1);
+        assert_eq!(mgr.check_party_count_mismatch(3).await, None);
+        assert!(Arc::ptr_eq(&mgr.received_routes, &snapshot.received_routes));
+        drop(mgr);
+        drop(snapshot);
+        drop(manager);
+        veilid.shutdown().await;
     }
 }

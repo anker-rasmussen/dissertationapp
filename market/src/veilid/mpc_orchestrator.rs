@@ -580,16 +580,14 @@ impl MpcOrchestrator {
         // Broadcast our route via peer private routes
         {
             let my_pubkey = &bidders[my_party_id];
-            route_manager
-                .lock()
-                .await
-                .broadcast_route_announcement(
-                    listing_key,
-                    my_pubkey,
-                    peer_route_blobs,
-                    &self.signing_key,
-                )
-                .await?;
+            let mgr = route_manager.lock().await.snapshot();
+            mgr.broadcast_route_announcement(
+                listing_key,
+                my_pubkey,
+                peer_route_blobs,
+                &self.signing_key,
+            )
+            .await?;
         }
 
         // Register our own route (so we include ourselves in the assembly)
@@ -1009,16 +1007,14 @@ impl MpcOrchestrator {
             rebroadcast_counter = rebroadcast_counter.wrapping_add(1);
             if rebroadcast_counter.is_multiple_of(3) && !peer_route_blobs.is_empty() {
                 let my_pubkey = &bidders[my_party_id];
-                route_manager
-                    .lock()
-                    .await
-                    .broadcast_route_announcement(
-                        listing_key,
-                        my_pubkey,
-                        peer_route_blobs,
-                        &self.signing_key,
-                    )
-                    .await?;
+                let mgr = route_manager.lock().await.snapshot();
+                mgr.broadcast_route_announcement(
+                    listing_key,
+                    my_pubkey,
+                    peer_route_blobs,
+                    &self.signing_key,
+                )
+                .await?;
             }
 
             // DHT fallback: every 2nd tick, read missing parties' bid record
@@ -1055,19 +1051,18 @@ impl MpcOrchestrator {
         let my_pubkey = &bidders[my_party_id];
         let expected_peers = bidders.len() - 1;
 
-        // Primary: send via MPC routes (ack carries peer's readiness back)
-        let mpc_sent = route_manager
-            .lock()
-            .await
+        // Primary: send via MPC routes (ack carries peer's readiness back).
+        // Network sends use a snapshot so the route-manager lock is never
+        // held across app_call round-trips (see MpcRouteManager::snapshot).
+        let mgr = route_manager.lock().await.snapshot();
+        let mpc_sent = mgr
             .send_ready_via_mpc_routes(listing_key, my_pubkey, num_parties, &self.signing_key)
             .await
             .unwrap_or(0);
 
         // Fallback: broadcast routes for peers that haven't imported our MPC route
         if !peer_route_blobs.is_empty() {
-            let _ = route_manager
-                .lock()
-                .await
+            let _ = mgr
                 .broadcast_mpc_ready(
                     listing_key,
                     my_pubkey,
@@ -1094,9 +1089,8 @@ impl MpcOrchestrator {
                 self.write_own_route_to_dht(route_manager, listing_key, bid_record_keys)
                     .await;
                 if !peer_route_blobs.is_empty() {
-                    let _ = route_manager
-                        .lock()
-                        .await
+                    let mgr = route_manager.lock().await.snapshot();
+                    let _ = mgr
                         .broadcast_route_announcement(
                             listing_key,
                             &my_pk,
@@ -1139,7 +1133,7 @@ impl MpcOrchestrator {
 
         let my_pubkey = &bidders[my_party_id];
         {
-            let mgr = route_manager.lock().await;
+            let mgr = route_manager.lock().await.snapshot();
             // Send via broadcast routes (reaches peers still in Phase 1)
             mgr.broadcast_mpc_ready(
                 listing_key,
@@ -1431,8 +1425,8 @@ impl MpcOrchestrator {
                     let mgr = route_manager.lock().await;
                     mgr.received_routes.clone()
                 };
-                let routes = received_routes.lock().await;
-                if let Some(route) = routes.get(target_pubkey).cloned() {
+                let route = received_routes.lock().await.get(target_pubkey).cloned();
+                if let Some(route) = route {
                     route
                 } else {
                     if start.elapsed() >= timeout {
