@@ -461,6 +461,13 @@ impl MpcOrchestrator {
                     .map(|b| (b.bidder.clone(), b.bid_key.clone()))
                     .collect();
 
+                // Bidder → signing key, to authenticate MpcReady acks.
+                let party_signers: HashMap<PublicKey, [u8; 32]> = bid_index
+                    .bids
+                    .iter()
+                    .map(|b| (b.bidder.clone(), b.signing_pubkey))
+                    .collect();
+
                 let auction_start = std::time::Instant::now();
                 let result = async {
                     // Exchange routes + readiness barrier with other parties
@@ -473,6 +480,7 @@ impl MpcOrchestrator {
                             peer_route_blobs,
                             broadcast_route,
                             &bid_record_keys,
+                            party_signers,
                         )
                         .await?;
                     let route_secs = route_start.elapsed().as_secs_f64();
@@ -541,6 +549,7 @@ impl MpcOrchestrator {
         peer_route_blobs: &[(String, Vec<u8>)],
         broadcast_route: Option<&(RouteId, Vec<u8>)>,
         bid_record_keys: &HashMap<PublicKey, RecordKey>,
+        party_signers: HashMap<PublicKey, [u8; 32]>,
     ) -> MarketResult<HashMap<usize, RouteId>> {
         info!(num_parties = bidders.len(), "Exchanging MPC routes");
 
@@ -564,6 +573,7 @@ impl MpcOrchestrator {
         // won't release it (the coordinator owns its lifecycle).
         let my_route_id = {
             let mut mgr = route_manager.lock().await;
+            mgr.set_party_signers(party_signers);
             if let Some((route_id, blob)) = broadcast_route {
                 mgr.use_existing_route(route_id.clone(), blob.clone());
                 route_id.clone()

@@ -291,10 +291,10 @@ impl AuctionCoordinator {
                 party_pubkey,
                 num_parties,
                 timestamp,
-            } => {
-                self.handle_mpc_ready(listing_key, party_pubkey, num_parties, timestamp, signer)
-                    .await
-            }
+            } => self
+                .handle_mpc_ready(listing_key, party_pubkey, num_parties, timestamp, signer)
+                .await
+                .map(|_| ()),
             AuctionMessage::WinnerBidReveal {
                 listing_key,
                 winner,
@@ -694,27 +694,25 @@ impl AuctionCoordinator {
         {
             // Try AuctionMessage first (WinnerDecryptionRequest, etc.)
             if let Ok(auction_msg) = AuctionMessage::from_bytes(&payload) {
-                // For MpcReady, the ack carries our own readiness data back
-                // to the sender; a single round-trip registers BOTH parties.
-                let ack = if let AuctionMessage::MpcReady {
-                    ref listing_key,
+                if let AuctionMessage::MpcReady {
+                    listing_key,
+                    party_pubkey,
                     num_parties,
-                    ..
+                    timestamp,
                 } = auction_msg
                 {
-                    AuctionMessage::mpc_ready(
-                        listing_key.clone(),
-                        self.my_node_id.clone(),
-                        num_parties,
-                        now_unix(),
-                    )
-                    .to_bytes()
-                    .unwrap_or_else(|_| vec![0x01])
-                } else {
-                    vec![0x01]
-                };
+                    return self
+                        .process_mpc_ready_call(
+                            listing_key,
+                            party_pubkey,
+                            num_parties,
+                            timestamp,
+                            signer,
+                        )
+                        .await;
+                }
                 self.handle_auction_message(auction_msg, signer).await?;
-                return Ok(ack);
+                return Ok(vec![0x01]);
             }
 
             // Not an AuctionMessage; peek-deserialize MpcEnvelope for routing.
@@ -752,6 +750,63 @@ impl AuctionCoordinator {
         // Not a signed envelope; fall back to normal processing.
         self.process_app_message(message).await?;
         Ok(vec![0x01])
+    }
+
+    /// Handle an `MpcReady` AppCall and build its reply.
+    ///
+    /// The reply carries OUR readiness (a signed `MpcReady` with our own
+    /// party count) only if the sender's signal was accepted into a live
+    /// route manager and we have entered the barrier ourselves; otherwise a
+    /// plain ACK.  Echoing the requester's count back (as before) meant a
+    /// party-count mismatch could never be detected via the ack path.
+    async fn process_mpc_ready_call(
+        &self,
+        listing_key: RecordKey,
+        party_pubkey: PublicKey,
+        num_parties: u32,
+        timestamp: u64,
+        signer: [u8; 32],
+    ) -> MarketResult<Vec<u8>> {
+        if !validate_timestamp(timestamp, now_unix()) {
+            warn!("Rejecting MpcReady with stale/future timestamp: {timestamp}");
+            return Ok(vec![0x01]);
+        }
+        let accepted = self
+            .handle_mpc_ready(
+                listing_key.clone(),
+                party_pubkey,
+                num_parties,
+                timestamp,
+                signer,
+            )
+            .await?;
+        if !accepted {
+            return Ok(vec![0x01]);
+        }
+        Ok(self
+            .signed_mpc_ready_ack(&listing_key)
+            .await
+            .unwrap_or_else(|| vec![0x01]))
+    }
+
+    /// Our own signed `MpcReady` for `listing_key`, if we are in its barrier.
+    pub(super) async fn signed_mpc_ready_ack(&self, listing_key: &RecordKey) -> Option<Vec<u8>> {
+        let manager = self
+            .mpc
+            .route_managers()
+            .lock()
+            .await
+            .get(listing_key)
+            .cloned()?;
+        let own_count = manager.lock().await.own_ready(&self.my_node_id).await?;
+        AuctionMessage::mpc_ready(
+            listing_key.clone(),
+            self.my_node_id.clone(),
+            own_count,
+            now_unix(),
+        )
+        .to_signed_bytes(&self.signing_key)
+        .ok()
     }
 
     /// Dispatch a single Veilid update (AppMessage, AppCall, RouteChange).

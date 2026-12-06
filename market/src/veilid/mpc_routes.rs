@@ -8,7 +8,7 @@ use veilid_core::{
     Sequencing, Stability, Target, VeilidAPI, CRYPTO_KIND_VLD0,
 };
 
-use super::bid_announcement::{AuctionMessage, MpcRouteEntry};
+use super::bid_announcement::{validate_timestamp, AuctionMessage, MpcRouteEntry, SignedEnvelope};
 use super::dht::{DHTOperations, OwnedDHTRecord};
 use crate::config::{bid_subkeys, mpc_route_hop_count, now_unix};
 use crate::error::{MarketError, MarketResult};
@@ -47,6 +47,44 @@ pub struct MpcRouteManager {
     /// `notify_one` if no one is waiting yet) only costs one extra second,
     /// never correctness.
     event_notify: Arc<Notify>,
+    /// Expected Ed25519 signer per party (from the MPC-input BidIndex), used
+    /// to authenticate `MpcReady` acks.
+    party_signers: HashMap<PublicKey, [u8; 32]>,
+}
+
+/// Validate an `MpcReady` ack returned by `target` for `listing_key`.
+///
+/// The ack must be a `SignedEnvelope` from the target's expected signing
+/// key, carrying an `MpcReady` for the same listing and party with a fresh
+/// timestamp.  Returns the responder's own `(num_parties, timestamp)`.
+/// Anything else (bare `[0x01]` ACK, unsigned/forged ack, mismatched
+/// identity) yields `None` and is simply not registered.
+pub(crate) fn parse_ready_ack(
+    response: &[u8],
+    listing_key: &RecordKey,
+    target: &PublicKey,
+    expected_signer: Option<&[u8; 32]>,
+    now: u64,
+) -> Option<(u32, u64)> {
+    let expected_signer = expected_signer?;
+    let (payload, signer) = SignedEnvelope::verify_and_unwrap(response).ok()?;
+    if &signer != expected_signer {
+        return None;
+    }
+    match AuctionMessage::from_bytes(&payload).ok()? {
+        AuctionMessage::MpcReady {
+            listing_key: ack_listing,
+            party_pubkey,
+            num_parties,
+            timestamp,
+        } if &ack_listing == listing_key
+            && &party_pubkey == target
+            && validate_timestamp(timestamp, now) =>
+        {
+            Some((num_parties, timestamp))
+        }
+        _ => None,
+    }
 }
 
 impl MpcRouteManager {
@@ -62,7 +100,23 @@ impl MpcRouteManager {
             received_blobs: Arc::new(Mutex::new(HashMap::new())),
             ready_parties: Arc::new(Mutex::new(HashMap::new())),
             event_notify: Arc::new(Notify::new()),
+            party_signers: HashMap::new(),
         }
+    }
+
+    /// Set the expected signing key per party (used to authenticate acks).
+    pub fn set_party_signers(&mut self, signers: HashMap<PublicKey, [u8; 32]>) {
+        self.party_signers = signers;
+    }
+
+    /// Our own registered party count, i.e. `Some` once we entered the
+    /// readiness barrier for this listing.
+    pub async fn own_ready(&self, my_pubkey: &PublicKey) -> Option<u32> {
+        self.ready_parties
+            .lock()
+            .await
+            .get(my_pubkey)
+            .map(|(count, _)| *count)
     }
 
     /// Clone the shared notifier fired on new route announcements / ready
@@ -506,16 +560,19 @@ impl MpcRouteManager {
             {
                 Ok(response) => {
                     sent += 1;
-                    // Parse ack: the responder's own MpcReady echoed back.
-                    // A single round-trip registers BOTH parties as ready.
-                    if let Ok(AuctionMessage::MpcReady {
-                        party_pubkey: ack_pk,
-                        num_parties: ack_np,
-                        timestamp: ack_ts,
-                        ..
-                    }) = AuctionMessage::from_bytes(&response)
-                    {
-                        if self.register_ready(ack_pk, ack_np, ack_ts).await {
+                    // A signed ack carries the responder's OWN readiness
+                    // (sent only once it accepted ours and is itself in the
+                    // barrier), so a single round-trip registers both
+                    // parties and a divergent party count trips the
+                    // mismatch check.
+                    if let Some((ack_np, ack_ts)) = parse_ready_ack(
+                        &response,
+                        listing_key,
+                        pubkey,
+                        self.party_signers.get(pubkey),
+                        now_unix(),
+                    ) {
+                        if self.register_ready(pubkey.clone(), ack_np, ack_ts).await {
                             debug!("MpcReady ack: registered peer {} as ready", pubkey);
                         }
                     }
@@ -768,5 +825,80 @@ mod snapshot_tests {
         drop(snapshot);
         drop(manager);
         veilid.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod ready_ack_tests {
+    use super::*;
+    use crate::mocks::{make_test_public_key, make_test_record_key};
+
+    const NOW: u64 = 1_000_000;
+
+    fn ack(listing: &RecordKey, party: &PublicKey, n: u32, ts: u64, key: &SigningKey) -> Vec<u8> {
+        AuctionMessage::mpc_ready(listing.clone(), party.clone(), n, ts)
+            .to_signed_bytes(key)
+            .unwrap()
+    }
+
+    #[test]
+    fn signed_ack_from_target_yields_its_own_count() {
+        let key = SigningKey::from_bytes(&[5u8; 32]);
+        let signer = key.verifying_key().to_bytes();
+        let (listing, peer) = (make_test_record_key(1), make_test_public_key(2));
+        let bytes = ack(&listing, &peer, 4, NOW, &key);
+        assert_eq!(
+            parse_ready_ack(&bytes, &listing, &peer, Some(&signer), NOW),
+            Some((4, NOW))
+        );
+    }
+
+    #[test]
+    fn unauthenticated_or_mismatched_acks_are_rejected() {
+        let key = SigningKey::from_bytes(&[5u8; 32]);
+        let other = SigningKey::from_bytes(&[6u8; 32]);
+        let signer = key.verifying_key().to_bytes();
+        let (listing, peer) = (make_test_record_key(1), make_test_public_key(2));
+
+        // Pre-fix wire format: bare, unsigned AuctionMessage echo.
+        let unsigned = AuctionMessage::mpc_ready(listing.clone(), peer.clone(), 4, NOW)
+            .to_bytes()
+            .unwrap();
+        assert_eq!(
+            parse_ready_ack(&unsigned, &listing, &peer, Some(&signer), NOW),
+            None
+        );
+        // Plain ACK byte.
+        assert_eq!(
+            parse_ready_ack(&[0x01], &listing, &peer, Some(&signer), NOW),
+            None
+        );
+        // Signed by someone else.
+        let forged = ack(&listing, &peer, 4, NOW, &other);
+        assert_eq!(
+            parse_ready_ack(&forged, &listing, &peer, Some(&signer), NOW),
+            None
+        );
+        // Claims to be a different party than the route we called.
+        let wrong_party = ack(&listing, &make_test_public_key(9), 4, NOW, &key);
+        assert_eq!(
+            parse_ready_ack(&wrong_party, &listing, &peer, Some(&signer), NOW),
+            None
+        );
+        // Different listing.
+        let wrong_listing = ack(&make_test_record_key(2), &peer, 4, NOW, &key);
+        assert_eq!(
+            parse_ready_ack(&wrong_listing, &listing, &peer, Some(&signer), NOW),
+            None
+        );
+        // Stale timestamp.
+        let stale = ack(&listing, &peer, 4, NOW - 3600, &key);
+        assert_eq!(
+            parse_ready_ack(&stale, &listing, &peer, Some(&signer), NOW),
+            None
+        );
+        // Unknown signer binding.
+        let good = ack(&listing, &peer, 4, NOW, &key);
+        assert_eq!(parse_ready_ack(&good, &listing, &peer, None, NOW), None);
     }
 }

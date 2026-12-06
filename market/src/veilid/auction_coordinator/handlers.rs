@@ -227,7 +227,7 @@ impl AuctionCoordinator {
         num_parties: u32,
         timestamp: u64,
         signer: [u8; 32],
-    ) -> MarketResult<()> {
+    ) -> MarketResult<bool> {
         info!(
             "Received MpcReady for listing {} from party {}",
             listing_key, party_pubkey
@@ -240,13 +240,13 @@ impl AuctionCoordinator {
             warn!(
                 "Rejecting MpcReady for listing {listing_key}: signer binding not found for party {party_pubkey}"
             );
-            return Ok(());
+            return Ok(false);
         };
         if expected_signer != signer {
             warn!(
                 "Rejecting MpcReady for listing {listing_key}: signer mismatch for party {party_pubkey}"
             );
-            return Ok(());
+            return Ok(false);
         }
 
         let manager = {
@@ -260,6 +260,7 @@ impl AuctionCoordinator {
                 .await
                 .register_ready(party_pubkey, num_parties, timestamp)
                 .await;
+            Ok(true)
         } else {
             debug!("Buffering MpcReady for unwatched auction {}", listing_key);
             self.buffer_mpc_signal(
@@ -272,8 +273,8 @@ impl AuctionCoordinator {
                 },
             )
             .await;
+            Ok(false)
         }
-        Ok(())
     }
 
     pub(super) async fn handle_winner_bid_reveal(
@@ -610,6 +611,48 @@ mod tests {
             .lock()
             .await
             .contains_key(&listing));
+        drop(coord);
+        veilid.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mpc_ready_ack_reports_responders_own_count_once_in_barrier() {
+        use crate::veilid::mpc_routes::parse_ready_ack;
+        let veilid = OfflineVeilid::start().await;
+        let coord = offline_coordinator(&veilid);
+        let listing = make_test_record_key(3);
+        coord.mpc.ensure_route_manager(&listing).await;
+
+        // Not in the barrier yet: no readiness to report.
+        assert!(coord.signed_mpc_ready_ack(&listing).await.is_none());
+
+        // We entered the barrier expecting 4 parties.
+        let manager = coord
+            .mpc
+            .route_managers()
+            .lock()
+            .await
+            .get(&listing)
+            .cloned()
+            .unwrap();
+        manager
+            .lock()
+            .await
+            .register_ready(coord.my_node_id.clone(), 4, now_unix())
+            .await;
+
+        let ack = coord.signed_mpc_ready_ack(&listing).await.unwrap();
+        let parsed = parse_ready_ack(
+            &ack,
+            &listing,
+            &coord.my_node_id,
+            Some(&coord.signing_pubkey_bytes()),
+            now_unix(),
+        );
+        // Our own count (4), regardless of what the requester expected, so a
+        // requester expecting 3 detects the divergence.
+        let (count, _) = parsed.unwrap();
+        assert_eq!(count, 4);
         drop(coord);
         veilid.shutdown().await;
     }
