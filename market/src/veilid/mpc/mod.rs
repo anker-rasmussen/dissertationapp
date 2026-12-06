@@ -843,6 +843,70 @@ impl MpcTunnelProxy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mocks::OfflineVeilid;
+
+    /// Two-party tunnel proxy (we are party 0) on an offline Veilid API.
+    pub(super) fn offline_proxy(
+        api: &VeilidAPI,
+        live_routes: Option<Arc<Mutex<HashMap<PublicKey, RouteId>>>>,
+        party_pubkeys: HashMap<usize, PublicKey>,
+    ) -> MpcTunnelProxy {
+        let me = SigningKey::from_bytes(&[1u8; 32]);
+        let peer = SigningKey::from_bytes(&[2u8; 32]);
+        MpcTunnelProxy::new(MpcTunnelConfig {
+            api: api.clone(),
+            party_id: 0,
+            session_id: "unit-test-session".into(),
+            party_routes: HashMap::new(),
+            party_blobs: HashMap::new(),
+            node_offset: 2000,
+            port_slot: 0,
+            signing_key: me.clone(),
+            party_signers: HashMap::from([
+                (0, me.verifying_key().to_bytes()),
+                (1, peer.verifying_key().to_bytes()),
+            ]),
+            live_routes,
+            party_pubkeys,
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn data_racing_open_is_never_stranded_in_pending() {
+        let veilid = OfflineVeilid::start().await;
+        let proxy = offline_proxy(&veilid.api, None, HashMap::new());
+
+        for stream_id in 0..200u64 {
+            let key: SessionKey = (1, stream_id);
+            let (tx, _rx) = mpsc::channel(1);
+            let p_data = proxy.clone();
+            let p_open = proxy.clone();
+            let data = tokio::spawn(async move {
+                p_data
+                    .buffer_if_no_session(key, 0, vec![0xAA])
+                    .await
+                    .unwrap()
+            });
+            let open = tokio::spawn(async move { p_open.register_session(key, || tx).await });
+            let direct = data.await.unwrap();
+            let (_, drained) = open.await.unwrap().expect("first Open registers");
+
+            // Exactly one path must own the payload: direct delivery (session
+            // already open) or the Open handler's drain.  Never left behind.
+            let drained_len = drained.map_or(0, |d| d.len());
+            assert_eq!(usize::from(direct.is_some()) + drained_len, 1);
+            assert!(
+                !proxy.inner.pending_data.lock().await.contains_key(&key),
+                "payload stranded in pending_data for stream {stream_id}"
+            );
+        }
+
+        // A second Open for an existing session must not register again.
+        let (tx, _rx) = mpsc::channel(1);
+        assert!(proxy.register_session((1, 0), || tx).await.is_none());
+        drop(proxy);
+        veilid.shutdown().await;
+    }
 
     #[test]
     fn test_mpc_message_open_roundtrip() {

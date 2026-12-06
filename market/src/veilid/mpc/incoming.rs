@@ -252,18 +252,15 @@ impl MpcTunnelProxy {
             // The writer task is spawned only after we know we've won the
             // race, inside the same critical section as the check, so the
             // check-and-insert remains atomic w.r.t. other Open handlers.
-            let session_count = {
-                let mut sessions = self.inner.sessions.lock().await;
-                if sessions.contains_key(&session_key) {
-                    warn!(
-                        "Open: race detected - session ({}, {}) already inserted by concurrent Open, dropping duplicate TCP connection",
-                        source_party_id, stream_id
-                    );
-                    return Ok(());
-                }
-                let sender = self.spawn_session_writer(session_key, wr);
-                sessions.insert(session_key, sender);
-                sessions.len()
+            let Some((session_count, buffered)) = self
+                .register_session(session_key, || self.spawn_session_writer(session_key, wr))
+                .await
+            else {
+                warn!(
+                    "Open: race detected - session ({}, {}) already inserted by concurrent Open, dropping duplicate TCP connection",
+                    source_party_id, stream_id
+                );
+                return Ok(());
             };
             info!(
                 "Open handler: session ({}, {}) created (total: {})",
@@ -271,10 +268,6 @@ impl MpcTunnelProxy {
             );
 
             // Flush any buffered data that arrived before this Open.
-            let buffered = {
-                let mut pending = self.inner.pending_data.lock().await;
-                pending.remove(&session_key)
-            };
             if let Some(buffered) = buffered {
                 let mut to_write = Vec::new();
                 for (seq, payload) in buffered {
@@ -391,32 +384,10 @@ impl MpcTunnelProxy {
         let data_start = std::time::Instant::now();
         let session_key: SessionKey = (source_party_id, stream_id);
 
-        let session_exists = self.inner.sessions.lock().await.contains_key(&session_key);
-
-        if !session_exists {
-            // Session not yet open; buffer with seq for reorder on flush
-            debug!(
-                "Data: buffering seq {} ({} bytes) for pending session ({}, {})",
-                seq,
-                payload.len(),
-                source_party_id,
-                stream_id
-            );
-            let mut pending = self.inner.pending_data.lock().await;
-            let total: usize = pending
-                .values()
-                .flat_map(|v| v.iter())
-                .map(|(_, p)| p.len())
-                .sum();
-            if total + payload.len() > 10 * 1024 * 1024 {
-                return Err(MarketError::Network(
-                    "MPC pending data buffer exceeded 10MB limit".into(),
-                ));
-            }
-            pending.entry(session_key).or_default().push((seq, payload));
-            drop(pending);
+        // Session not yet open: buffered with seq for reorder on flush.
+        let Some(payload) = self.buffer_if_no_session(session_key, seq, payload).await? else {
             return Ok(());
-        }
+        };
 
         // Reorder: deliver_ordered returns payloads ready to write in seq order
         let t_reorder = std::time::Instant::now();
@@ -448,6 +419,72 @@ impl MpcTunnelProxy {
             data_start.elapsed()
         );
         Ok(())
+    }
+
+    /// Insert a new session and take any data buffered for it, atomically
+    /// w.r.t. [`Self::buffer_if_no_session`] (both run under the `sessions`
+    /// lock; lock order is `sessions` → `pending_data`).
+    ///
+    /// `make_sender` is only invoked once we know we won the race, so a
+    /// losing concurrent Open never spawns a writer task.  Returns `None` if
+    /// the session already exists, else `(session_count, buffered_data)`.
+    #[allow(clippy::type_complexity)]
+    pub(super) async fn register_session(
+        &self,
+        session_key: SessionKey,
+        make_sender: impl FnOnce() -> tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> Option<(usize, Option<Vec<(u64, Vec<u8>)>>)> {
+        let mut sessions = self.inner.sessions.lock().await;
+        if sessions.contains_key(&session_key) {
+            return None;
+        }
+        sessions.insert(session_key, make_sender());
+        let buffered = self.inner.pending_data.lock().await.remove(&session_key);
+        let count = sessions.len();
+        drop(sessions);
+        Some((count, buffered))
+    }
+
+    /// Buffer a Data payload if its session is not open yet.
+    ///
+    /// The existence check and the push happen under the same `sessions`
+    /// lock that [`Self::register_session`] holds while inserting and
+    /// draining, so a payload can never be pushed *after* the Open handler
+    /// has already drained the buffer (which would strand that seq and stall
+    /// the reorder buffer forever).  Returns the payload back if the session
+    /// exists and it should be delivered directly.
+    pub(super) async fn buffer_if_no_session(
+        &self,
+        session_key: SessionKey,
+        seq: u64,
+        payload: Vec<u8>,
+    ) -> MarketResult<Option<Vec<u8>>> {
+        let sessions = self.inner.sessions.lock().await;
+        if sessions.contains_key(&session_key) {
+            return Ok(Some(payload));
+        }
+        debug!(
+            "Data: buffering seq {} ({} bytes) for pending session ({}, {})",
+            seq,
+            payload.len(),
+            session_key.0,
+            session_key.1
+        );
+        let mut pending = self.inner.pending_data.lock().await;
+        let total: usize = pending
+            .values()
+            .flat_map(|v| v.iter())
+            .map(|(_, p)| p.len())
+            .sum();
+        if total + payload.len() > 10 * 1024 * 1024 {
+            return Err(MarketError::Network(
+                "MPC pending data buffer exceeded 10MB limit".into(),
+            ));
+        }
+        pending.entry(session_key).or_default().push((seq, payload));
+        drop(pending);
+        drop(sessions);
+        Ok(None)
     }
 
     /// Process an incoming `AppCall` for MPC tunnel messages.
