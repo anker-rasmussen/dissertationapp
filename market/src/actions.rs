@@ -5,9 +5,10 @@
 
 use crate::error::{MarketError, MarketResult};
 use crate::shared_state::SharedAppState;
+use crate::traits::{SystemTimeProvider, TimeProvider};
 use crate::{
-    encrypt_content, generate_key, Bid, BidOperations, BidRecord, CatalogEntry, DHTOperations,
-    DhtStore, Listing, ListingOperations, PublicListing,
+    encrypt_content, generate_key, validate_bid_amount, Bid, BidOperations, BidRecord, BidStorage,
+    CatalogEntry, DHTOperations, DhtStore, Listing, ListingOperations, PublicListing,
 };
 use tracing::{debug, info, warn};
 use veilid_core::RecordKey;
@@ -35,6 +36,8 @@ pub async fn create_and_publish_listing(
     let duration: u64 = duration_str
         .parse()
         .map_err(|e| MarketError::Validation(format!("Invalid duration '{duration_str}': {e}")))?;
+    // Validate before any DHT writes so a bad reserve leaves no orphan record.
+    validate_bid_amount("reserve price", reserve_price)?;
 
     // Generate encryption key and encrypt content
     let key = generate_key();
@@ -159,6 +162,17 @@ pub async fn fetch_listing(dht: &DHTOperations, key_str: &str) -> MarketResult<P
     }
 }
 
+/// Refuse a bid once the listing's deadline has passed (`now >= auction_end`).
+fn ensure_bidding_open(listing: &PublicListing, now: u64) -> MarketResult<()> {
+    if listing.has_ended_at(now) {
+        return Err(MarketError::Validation(format!(
+            "Auction for listing {} closed at {} (now {now}); bid refused",
+            listing.key, listing.auction_end
+        )));
+    }
+    Ok(())
+}
+
 /// Submit a bid on a listing.
 pub async fn submit_bid(
     state: &SharedAppState,
@@ -166,6 +180,8 @@ pub async fn submit_bid(
     listing_key: &str,
     amount: u64,
 ) -> MarketResult<String> {
+    validate_bid_amount("bid amount", amount)?;
+
     // Get bidder's public key
     let node_state = state.get_node_state();
     let bidder_str = node_state
@@ -176,6 +192,26 @@ pub async fn submit_bid(
 
     let listing_record_key = RecordKey::try_from(listing_key)?;
 
+    // One bid per node per listing: a second bid would overwrite the local
+    // value/nonce while peers and the DHT registry keep the first BidRecord,
+    // breaking commitment verification. Fail fast before any DHT work.
+    if state
+        .bid_storage
+        .get_bid_key(&listing_record_key)
+        .await
+        .is_some()
+    {
+        return Err(BidStorage::already_bid_error(&listing_record_key));
+    }
+
+    // Refuse bids once the auction deadline has passed.
+    let listing_ops = ListingOperations::new(dht.clone());
+    let listing = listing_ops
+        .get_listing(&listing_record_key)
+        .await?
+        .ok_or_else(|| MarketError::NotFound(format!("Listing {listing_key} not found")))?;
+    ensure_bidding_open(&listing, SystemTimeProvider.now_unix())?;
+
     // Create the bid with commitment
     let bid = Bid::new(listing_record_key.clone(), bidder.clone(), amount);
 
@@ -185,14 +221,9 @@ pub async fn submit_bid(
         hex::encode(&bid.commitment[..8])
     );
 
-    // Store bid value locally for later reveal
-    if let Some(nonce) = bid.reveal_nonce {
-        state
-            .bid_storage
-            .store_bid(&listing_record_key, amount, nonce)
-            .await;
-        debug!("Stored bid value locally for MPC execution");
-    }
+    let nonce = bid
+        .reveal_nonce
+        .ok_or_else(|| MarketError::InvalidState("Bid has no reveal nonce".into()))?;
 
     // Create BidRecord and publish to DHT
     let bid_ops = BidOperations::new(dht.clone());
@@ -211,25 +242,25 @@ pub async fn submit_bid(
     };
     let bid_record_own = bid_ops.publish_bid(bid_record.clone()).await?;
 
-    // Retain the owner keypair so we can write MPC route blobs to this
-    // bid record's subkey 1 during DHT-backed route exchange.
-    state
-        .bid_storage
-        .store_bid_owner(&listing_record_key, bid_record_own.owner.clone())
-        .await;
-
     // Update bid_key with the actual DHT record key
     bid_record.bid_key = bid_record_own.key.clone();
     // Re-write finalized BidRecord so persisted data carries the real bid_key.
     dht.set_value(&bid_record_own, bid_record.to_cbor()?)
         .await?;
 
-    // Store bid_key in local storage
+    // Atomically commit value/nonce + bid_key locally (refuses a concurrent
+    // second bid that raced past the early check above).
     state
         .bid_storage
-        .store_bid_key(&listing_record_key, &bid_record.bid_key)
+        .commit_bid(&listing_record_key, amount, nonce, &bid_record.bid_key)
+        .await?;
+    // Retain the owner keypair so we can write MPC route blobs to this
+    // bid record's subkey 1 during DHT-backed route exchange.
+    state
+        .bid_storage
+        .store_bid_owner(&listing_record_key, bid_record_own.owner.clone())
         .await;
-    debug!("Stored bid key locally for MPC coordination");
+    debug!("Committed bid value and key locally for MPC coordination");
 
     // Broadcast bid announcement
     if let Some(coordinator) = state.coordinator() {
@@ -262,11 +293,8 @@ pub async fn submit_bid(
     }
 
     // Watch listing for deadline
-    let listing_ops = ListingOperations::new(dht.clone());
-    if let Some(listing) = listing_ops.get_listing(&listing_record_key).await? {
-        if let Some(coordinator) = state.coordinator() {
-            coordinator.watch_listing(listing).await;
-        }
+    if let Some(coordinator) = state.coordinator() {
+        coordinator.watch_listing(listing).await;
     }
 
     Ok(format!(
@@ -289,4 +317,42 @@ pub async fn fetch_registry_listings(
 
     let listings = coordinator.fetch_all_listings().await?;
     Ok(listings.into_iter().map(|e| (e.key, e.title)).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mocks::{make_test_public_key, make_test_record_key, MockTime};
+
+    fn listing_ending_at_4600() -> PublicListing {
+        Listing::builder_with_time(MockTime::new(1000))
+            .key(make_test_record_key(1))
+            .seller(make_test_public_key(2))
+            .title("Deadline")
+            .encrypted_content(vec![1], [0u8; 12], "k".to_string())
+            .reserve_price(10)
+            .auction_duration(3600)
+            .build()
+            .unwrap()
+            .to_public()
+    }
+
+    #[test]
+    fn test_ensure_bidding_open_before_deadline() {
+        let listing = listing_ending_at_4600();
+        let time = MockTime::new(4599);
+        assert!(ensure_bidding_open(&listing, time.now_unix()).is_ok());
+    }
+
+    #[test]
+    fn test_ensure_bidding_open_rejects_at_and_after_deadline() {
+        let listing = listing_ending_at_4600();
+        for now in [4600, 4601, 9999] {
+            let time = MockTime::new(now);
+            assert!(matches!(
+                ensure_bidding_open(&listing, time.now_unix()),
+                Err(MarketError::Validation(_))
+            ));
+        }
+    }
 }

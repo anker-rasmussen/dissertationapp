@@ -404,11 +404,7 @@ impl HeadlessParticipant {
         Ok((listing_key, decryption_key))
     }
 
-    async fn place_bid(
-        &mut self,
-        listing_key: &str,
-        amount: u64,
-    ) -> anyhow::Result<Option<String>> {
+    async fn place_bid(&mut self, listing_key: &str, amount: u64) -> anyhow::Result<String> {
         let resp = self
             .send(&serde_json::json!({
                 "cmd": "PlaceBid",
@@ -416,7 +412,7 @@ impl HeadlessParticipant {
                 "amount": amount,
             }))
             .await?;
-        Ok(resp["data"]["bid_key"].as_str().map(String::from))
+        bid_key_from_response(&resp)
     }
 
     async fn get_decryption_key(&mut self, listing_key: &str) -> anyhow::Result<Option<String>> {
@@ -652,19 +648,34 @@ fn build_ssh_argv(
 
 // ── Helpers: bid retry ────────────────────────────────────────────────
 
+/// A PlaceBid response only counts as a placed bid if it carries a bid_key.
+fn bid_key_from_response(resp: &serde_json::Value) -> anyhow::Result<String> {
+    resp["data"]["bid_key"]
+        .as_str()
+        .map(String::from)
+        .ok_or_else(|| anyhow::anyhow!("PlaceBid response missing bid_key: {resp}"))
+}
+
+/// Validation errors (out-of-range amount, re-bid, auction closed) are
+/// permanent: retrying cannot succeed and could only mask the cause.
+fn is_permanent_bid_error(e: &anyhow::Error) -> bool {
+    let msg = e.to_string();
+    msg.contains("Validation failed") || msg.contains("missing bid_key")
+}
+
 async fn place_bid_with_retry(
     node: &mut HeadlessParticipant,
     listing_key: &str,
     amount: u64,
     timeout_secs: u64,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<String> {
     let start = Instant::now();
     let max_wait = Duration::from_secs(timeout_secs);
     loop {
         match node.place_bid(listing_key, amount).await {
             Ok(key) => return Ok(key),
             Err(e) => {
-                if start.elapsed() > max_wait {
+                if is_permanent_bid_error(&e) || start.elapsed() > max_wait {
                     return Err(e);
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
@@ -692,6 +703,8 @@ struct BenchMetrics {
     tunnel_bytes_sent: Option<u64>,
     tunnel_bytes_recv: Option<u64>,
     app_calls_sent: Option<u64>,
+    /// A `mpc_failed` event was seen (MP-SPDZ exited non-zero / errored).
+    mpc_failed: bool,
 }
 
 fn parse_bench_lines(lines: &[String]) -> BenchMetrics {
@@ -721,6 +734,7 @@ fn parse_bench_lines(lines: &[String]) -> BenchMetrics {
                 m.tunnel_bytes_recv = v["tunnel_bytes_recv"].as_u64();
                 m.app_calls_sent = v["app_calls_sent"].as_u64();
             }
+            Some("mpc_failed") => m.mpc_failed = true,
             _ => {}
         }
     }
@@ -757,6 +771,9 @@ enum FailureReason {
     SynAck,
     Mpc,
     Verification,
+    /// Key delivered, but the MPC output was wrong (the highest bidder's
+    /// node logged a loss): `mpc_output_correct == false`.
+    MpcOutput,
     KeyDelivery,
     /// Generic fallback for an inconclusive abort (e.g. the winner process
     /// died with no BENCH evidence at all, not even route_exchange) - used
@@ -775,6 +792,7 @@ impl FailureReason {
             Self::SynAck => "synack",
             Self::Mpc => "mpc",
             Self::Verification => "verification",
+            Self::MpcOutput => "mpc_output",
             Self::KeyDelivery => "key_delivery",
             Self::Timeout => "timeout",
         }
@@ -785,7 +803,9 @@ impl FailureReason {
 /// classifying an inconclusive failure (winner process died, or the
 /// mpc-stage deadline elapsed and we need to tell synack vs mpc apart).
 fn deepest_seller_phase_reason(m: &BenchMetrics) -> FailureReason {
-    if m.mpc_wall_secs.is_some() {
+    if m.mpc_failed {
+        FailureReason::Mpc
+    } else if m.mpc_wall_secs.is_some() {
         FailureReason::KeyDelivery
     } else if m.synack_secs.is_some() || m.compile_secs.is_some() {
         FailureReason::Mpc
@@ -884,6 +904,16 @@ async fn wait_for_outcome(
 
         let seller_metrics = parse_bench_lines(&participants[0].stderr_lines_snapshot());
         let now = Instant::now();
+
+        // Fail fast: the seller's MP-SPDZ run errored, no key will follow.
+        if seller_metrics.mpc_failed {
+            return MonitorOutcome {
+                success: false,
+                failure_reason: Some(FailureReason::Mpc),
+                total_secs: now.saturating_duration_since(t_deadline).as_secs_f64(),
+                verify_key_secs: None,
+            };
+        }
 
         match stage {
             Stage::RouteExchange => {
@@ -1368,6 +1398,37 @@ fn append_csv_row(path: &PathBuf, row: &TrialRow) -> anyhow::Result<()> {
 
 // ── CSV resume support ──────────────────────────────────────────────
 
+/// Run parameters that must match for a prior CSV row to count as "done":
+/// rows from a different hop count, auction duration or devnet mode are a
+/// different experiment and must not suppress this run's trials.
+struct ResumeSlice {
+    hop_count: usize,
+    warm_devnet: bool,
+    auction_duration_secs: u64,
+}
+
+impl ResumeSlice {
+    fn new(meta: &RunMeta, cfg: &BenchConfig) -> Self {
+        Self {
+            hop_count: meta.hop_count,
+            warm_devnet: cfg.devnet_mode == DevnetMode::Warm,
+            auction_duration_secs: cfg.auction_duration_secs,
+        }
+    }
+
+    /// v2 columns: hop_count=8, warm_devnet=9, auction_duration_secs=11.
+    fn matches(&self, cols: &[&str]) -> bool {
+        cols[8].parse::<usize>().ok() == Some(self.hop_count)
+            && cols[9].parse::<bool>().ok() == Some(self.warm_devnet)
+            && cols[11].parse::<u64>().ok() == Some(self.auction_duration_secs)
+    }
+}
+
+/// Replicated-ring (`replicated-ring-party.x`) is fixed at exactly 3 parties.
+fn protocol_supports_party_count(protocol_label: &str, parties: usize) -> bool {
+    !protocol_binary_name(protocol_label).contains("replicated-ring") || parties == 3
+}
+
 /// Count completed iterations per (protocol, devnet_size, party_count) from existing CSV.
 /// Returns a set of (devnet_size, party_count, iteration) tuples already done.
 ///
@@ -1379,10 +1440,12 @@ fn append_csv_row(path: &PathBuf, row: &TrialRow) -> anyhow::Result<()> {
 /// rather than a real result, so those are always retried. The skip
 /// granularity stays per-(devnet,parties,iteration), same as before; a
 /// (devnet,parties) "cell" is implicitly complete once all of its
-/// `0..iters` iterations have a qualifying row.
+/// `0..iters` iterations have a qualifying row. Rows from a different
+/// [`ResumeSlice`] (hop count, devnet mode, auction duration) never count.
 fn load_completed_iterations(
     path: &PathBuf,
     protocol: &str,
+    slice: &ResumeSlice,
 ) -> std::collections::HashSet<(u32, usize, usize)> {
     let mut done = std::collections::HashSet::new();
     let contents = match std::fs::read_to_string(path) {
@@ -1394,7 +1457,7 @@ fn load_completed_iterations(
         if cols.len() < 14 {
             continue;
         }
-        if cols[4] != protocol {
+        if cols[4] != protocol || !slice.matches(&cols) {
             continue;
         }
         let (Ok(devnet), Ok(parties), Ok(iter)) = (
@@ -1455,7 +1518,8 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // Load already-completed iterations so we can resume
-    let completed = load_completed_iterations(&cfg.out_path, &mpc_protocol);
+    let completed =
+        load_completed_iterations(&cfg.out_path, &mpc_protocol, &ResumeSlice::new(&meta, &cfg));
     if !completed.is_empty() {
         eprintln!(
             "[bench] Resuming: found {} completed iterations in {}",
@@ -1473,6 +1537,10 @@ async fn main() -> anyhow::Result<()> {
     for &devnet_size in &cfg.devnet_sizes {
         for &parties in &cfg.party_counts {
             if parties < 3 {
+                continue;
+            }
+            if !protocol_supports_party_count(&mpc_protocol, parties) {
+                eprintln!("[bench] Skipping N={parties}: {mpc_protocol} supports only N=3");
                 continue;
             }
 
@@ -1617,6 +1685,15 @@ fn apply_final_metrics(
     row.app_calls_sent = app_calls_sent_total;
 
     row.mpc_output_correct = winner_node_outcome;
+}
+
+/// A trial only counts as a success if the MPC output was correct whenever
+/// that is known (`mpc_output_correct == Some(false)` demotes it).
+fn require_correct_mpc_output(row: &mut TrialRow) {
+    if row.success && row.mpc_output_correct == Some(false) {
+        row.success = false;
+        row.failure_reason = Some(FailureReason::MpcOutput.as_str().to_string());
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1784,6 +1861,7 @@ async fn run_auction_iteration(
         }
 
         apply_final_metrics(&mut row, &mut participants, parties);
+        require_correct_mpc_output(&mut row);
     }
 
     row.timestamp = unix_now();
@@ -1874,6 +1952,36 @@ mod tests {
     }
 
     #[test]
+    fn mpc_failed_event_attributes_failure_to_mpc() {
+        let lines = vec![
+            r#"INFO BENCH: {"event":"phase","name":"compile","secs":0.10}"#.to_string(),
+            r#"INFO BENCH: {"event":"mpc_failed","party_id":0,"mpc_wall_secs":3.00}"#.to_string(),
+        ];
+        let m = parse_bench_lines(&lines);
+        assert!(m.mpc_failed);
+        assert!(m.mpc_wall_secs.is_none(), "no mpc_complete was emitted");
+        assert_eq!(deepest_seller_phase_reason(&m), FailureReason::Mpc);
+    }
+
+    #[test]
+    fn mpc_complete_null_metrics_become_empty_csv_cells() {
+        let lines = vec![
+            r#"BENCH: {"event":"mpc_complete","party_id":0,"mpc_wall_secs":4.00,"mpc_self_secs":null,"data_sent_mb":null,"rounds":null,"global_data_mb":null,"tunnel_bytes_sent":1,"tunnel_bytes_recv":2,"app_calls_sent":3,"app_calls_recv":4}"#.to_string(),
+        ];
+        let m = parse_bench_lines(&lines);
+        assert_eq!(m.mpc_wall_secs, Some(4.0));
+        assert!(m.mpc_self_secs.is_none() && m.rounds.is_none() && m.data_sent_mb.is_none());
+
+        let mut row = TrialRow::new(&sample_meta(), &sample_cfg(), 20, 3, 0, "mascot");
+        row.mpc_self_secs = m.mpc_self_secs;
+        row.rounds = m.rounds;
+        let line = row.to_csv_line();
+        let cols: Vec<&str> = line.split(',').collect();
+        assert_eq!(cols[20], ""); // mpc_self_secs
+        assert_eq!(cols[24], ""); // rounds
+    }
+
+    #[test]
     fn extract_won_lost_detects_mpc_result_lines() {
         let won = vec![
             "noise".to_string(),
@@ -1917,7 +2025,8 @@ mod tests {
         );
         std::fs::write(&path, contents).unwrap();
 
-        let done = load_completed_iterations(&path, "mascot");
+        let slice = ResumeSlice::new(&sample_meta(), &sample_cfg());
+        let done = load_completed_iterations(&path, "mascot", &slice);
         assert!(
             !done.contains(&(20, 3, 0)),
             "spawn failure should be retried"
@@ -1929,6 +2038,98 @@ mod tests {
         assert!(done.contains(&(20, 3, 2)), "success should be skipped");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_completed_iterations_ignores_rows_from_other_slices() {
+        let dir =
+            std::env::temp_dir().join(format!("bench-test-{}-{}", std::process::id(), line!()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("resume.csv");
+
+        let mut hop2_meta = sample_meta();
+        hop2_meta.hop_count = 2;
+        let mut long_cfg = sample_cfg();
+        long_cfg.auction_duration_secs = 60;
+        let mut warm_cfg = sample_cfg();
+        warm_cfg.devnet_mode = DevnetMode::Warm;
+
+        let mut rows = Vec::new();
+        for (iter, (meta, cfg)) in [
+            (hop2_meta, sample_cfg()),
+            (sample_meta(), long_cfg),
+            (sample_meta(), warm_cfg),
+            (sample_meta(), sample_cfg()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut row = TrialRow::new(&meta, &cfg, 20, 3, iter, "mascot");
+            row.success = true;
+            rows.push(row.to_csv_line());
+        }
+        std::fs::write(&path, format!("{CSV_HEADER}\n{}\n", rows.join("\n"))).unwrap();
+
+        let slice = ResumeSlice::new(&sample_meta(), &sample_cfg());
+        let done = load_completed_iterations(&path, "mascot", &slice);
+        assert!(
+            !done.contains(&(20, 3, 0)),
+            "hop_count=2 row must not count"
+        );
+        assert!(
+            !done.contains(&(20, 3, 1)),
+            "different duration must not count"
+        );
+        assert!(
+            !done.contains(&(20, 3, 2)),
+            "warm row must not count for cold run"
+        );
+        assert!(done.contains(&(20, 3, 3)), "matching slice counts");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replicated_ring_only_runs_three_parties() {
+        assert!(protocol_supports_party_count("ring", 3));
+        assert!(!protocol_supports_party_count("ring", 4));
+        assert!(!protocol_supports_party_count(
+            "replicated-ring-party.x",
+            10
+        ));
+        assert!(protocol_supports_party_count("mascot", 10));
+        assert!(protocol_supports_party_count("shamir", 5));
+    }
+
+    #[test]
+    fn place_bid_requires_bid_key() {
+        let ok = serde_json::json!({"status": "Ok", "data": {"bid_key": "VLD0:abc"}});
+        assert_eq!(bid_key_from_response(&ok).unwrap(), "VLD0:abc");
+        let missing = serde_json::json!({"status": "Ok", "data": {"bid_key": null}});
+        let err = bid_key_from_response(&missing).unwrap_err();
+        assert!(is_permanent_bid_error(&err));
+        assert!(is_permanent_bid_error(&anyhow::anyhow!(
+            "Validation failed: A bid has already been placed"
+        )));
+        assert!(!is_permanent_bid_error(&anyhow::anyhow!(
+            "Not found: Listing"
+        )));
+    }
+
+    #[test]
+    fn wrong_mpc_output_is_not_a_success() {
+        let mut row = TrialRow::new(&sample_meta(), &sample_cfg(), 20, 3, 0, "mascot");
+        row.success = true;
+        row.mpc_output_correct = Some(false);
+        require_correct_mpc_output(&mut row);
+        assert!(!row.success);
+        assert_eq!(row.failure_reason.as_deref(), Some("mpc_output"));
+
+        // Unknown correctness (None) leaves a success alone.
+        let mut unknown = TrialRow::new(&sample_meta(), &sample_cfg(), 20, 3, 0, "mascot");
+        unknown.success = true;
+        require_correct_mpc_output(&mut unknown);
+        assert!(unknown.success);
     }
 
     // ── Warm devnet / scaled warmup ──────────────────────────────────

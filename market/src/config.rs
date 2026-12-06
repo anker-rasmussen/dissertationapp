@@ -85,6 +85,14 @@ pub const DEFAULT_MPC_EXECUTION_TIMEOUT_SECS: u64 = 3600;
 /// Override via `MPC_PROTOCOL` env var for alternative protocols.
 pub const DEFAULT_MPC_PROTOCOL: &str = "mascot-party.x";
 
+/// Largest bid / reserve price the MPC auction compares correctly (2^15 - 1).
+///
+/// Tied to `program.set_bit_length(16)` in MP-SPDZ
+/// `Programs/Source/auction_n.mpc`: MP-SPDZ secret comparisons are only
+/// correct for signed 16-bit inputs, so any value >= 2^15 can silently produce
+/// the wrong winner. Change this together with that bit length.
+pub const MAX_BID: u64 = (1 << 15) - 1;
+
 // --- MPC Orchestrator ---
 
 /// Delay before first route collection check (allows late parties to publish).
@@ -174,6 +182,15 @@ pub const PEER_ROUTE_WAIT_SECS: u64 = 5;
 /// How long the stabilization loop polls for new bid announcements
 /// after an auction deadline fires.  Covers DHT propagation delay.
 pub const BID_DISCOVERY_STABILIZATION_SECS: u64 = 5;
+
+/// How long after a listing's deadline a received bid announcement still counts.
+///
+/// Bids themselves are refused locally once `now >= auction_end`,
+/// but an announcement for a bid placed before the deadline may arrive (or
+/// be retried by the bidder's monitor) slightly later; bid discovery keeps
+/// picking those up for one monitor tick plus the stabilisation window.
+pub const BID_ANNOUNCEMENT_GRACE_SECS: u64 =
+    MONITOR_POLL_INTERVAL_SECS + BID_DISCOVERY_STABILIZATION_SECS;
 
 // --- Retry Limits ---
 

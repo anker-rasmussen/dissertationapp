@@ -17,17 +17,52 @@ fn resolve_protocol(_: usize) -> String {
         .unwrap_or_else(|_| crate::config::DEFAULT_MPC_PROTOCOL.to_string())
 }
 
+/// Compile-flag variant of `auction_n` for a protocol binary: ring protocols
+/// need `-R 64`, field protocols (mascot, shamir, ...) share one compilation.
+/// Returns the `compile.py -o` output prefix and the extra compile flags.
+fn compile_variant(protocol_binary: &str) -> (&'static str, &'static [&'static str]) {
+    if protocol_binary.contains("ring") {
+        ("ring64", &["-R", "64"])
+    } else {
+        ("field", &[])
+    }
+}
+
+/// Compiled program name (`<variant>-auction_n-<N>`, as produced by
+/// `compile.py -o <variant> auction_n -- <N>`). Keyed by compile flags so a
+/// ring (`-R 64`) schedule is never reused for a field protocol or vice versa.
+pub(crate) fn compiled_program_name(protocol_binary: &str, num_parties: usize) -> String {
+    let (variant, _) = compile_variant(protocol_binary);
+    format!("{variant}-auction_n-{num_parties}")
+}
+
+/// Arguments to `compile.py` for the given protocol binary and party count.
+fn compile_args(protocol_binary: &str, num_parties: usize) -> Vec<String> {
+    let (variant, flags) = compile_variant(protocol_binary);
+    let mut args: Vec<String> = flags.iter().map(ToString::to_string).collect();
+    args.extend(["-o".to_string(), variant.to_string()]);
+    args.extend([
+        "auction_n".to_string(),
+        "--".to_string(),
+        num_parties.to_string(),
+    ]);
+    args
+}
+
 /// Compile the MPC program for the given number of parties using MP-SPDZ's `compile.py`.
 ///
 /// Uses a filesystem lock to prevent concurrent compilation because multiple market nodes
 /// on the same machine share the MP-SPDZ directory and would otherwise race on
-/// `Programs/Schedules/auction_n-N.sch`, causing
-/// `Fatal error: Error reading Programs/Schedules/auction_n-N.sch`.
+/// `Programs/Schedules/<variant>-auction_n-N.sch`, causing
+/// `Fatal error: Error reading Programs/Schedules/<variant>-auction_n-N.sch`.
 ///
 /// Skips compilation entirely if the schedule file already exists (the auction_n
-/// program is static, so recompilation is unnecessary).
+/// program is static, so recompilation is unnecessary). The schedule name
+/// encodes the compile flags (see [`compiled_program_name`]).
 pub(crate) async fn compile_mpc_program(mp_spdz_dir: &str, num_parties: usize) -> MarketResult<()> {
-    let schedule_path = format!("{mp_spdz_dir}/Programs/Schedules/auction_n-{num_parties}.sch");
+    let protocol_binary = resolve_protocol(num_parties);
+    let program_name = compiled_program_name(&protocol_binary, num_parties);
+    let schedule_path = format!("{mp_spdz_dir}/Programs/Schedules/{program_name}.sch");
 
     // Fast path: already compiled
     if std::path::Path::new(&schedule_path).exists() {
@@ -39,7 +74,7 @@ pub(crate) async fn compile_mpc_program(mp_spdz_dir: &str, num_parties: usize) -
     }
 
     // Acquire a filesystem lock so only one process compiles at a time
-    let lock_path = format!("{mp_spdz_dir}/Programs/Schedules/.compile-{num_parties}.lock");
+    let lock_path = format!("{mp_spdz_dir}/Programs/Schedules/.compile-{program_name}.lock");
     let lock_file = std::fs::File::create(&lock_path)
         .map_err(|e| MarketError::Process(format!("Failed to create compile lock file: {e}")))?;
 
@@ -65,20 +100,14 @@ pub(crate) async fn compile_mpc_program(mp_spdz_dir: &str, num_parties: usize) -
         return Ok(());
     }
 
-    let protocol_binary = resolve_protocol(num_parties);
-    let is_ring = protocol_binary.contains("ring");
-
     info!(
-        "Compiling auction_n program for {} parties (ring={}, binary={})...",
-        num_parties, is_ring, protocol_binary
+        "Compiling {} for {} parties (binary={})...",
+        program_name, num_parties, protocol_binary
     );
 
     let mut cmd = Command::new(format!("{mp_spdz_dir}/compile.py"));
     cmd.current_dir(mp_spdz_dir);
-    if is_ring {
-        cmd.arg("-R").arg("64");
-    }
-    cmd.arg("auction_n").arg("--").arg(num_parties.to_string());
+    cmd.args(compile_args(&protocol_binary, num_parties));
 
     let compile_output = cmd.output().await;
 
@@ -125,14 +154,19 @@ pub(crate) async fn spawn_mpc_party(
     base_port: u16,
     timeout_secs: u64,
 ) -> MarketResult<std::process::Output> {
+    // Defence in depth: auction_n.mpc compares at 16 bits, so an out-of-range
+    // input would yield a silently wrong winner. Refuse before spawning.
+    crate::marketplace::validate_bid_amount("MPC input", bid_value)?;
+
     let protocol_binary = resolve_protocol(num_parties);
 
     info!(
-        "Executing MP-SPDZ auction_n-{} program ({}, interactive)...",
-        num_parties, protocol_binary
+        "Executing MP-SPDZ {} program ({}, interactive)...",
+        compiled_program_name(&protocol_binary, num_parties),
+        protocol_binary
     );
 
-    let program_name = format!("auction_n-{num_parties}");
+    let program_name = compiled_program_name(&protocol_binary, num_parties);
     let mut cmd = Command::new(format!("{mp_spdz_dir}/{protocol_binary}"));
     // MP-SPDZ binaries link against libraries in <MP-SPDZ>/local/lib (e.g. a
     // pinned boost) that may no longer exist system-wide; prepend it so the
@@ -219,11 +253,14 @@ pub(crate) async fn spawn_mpc_party(
         Ok(Ok(status)) => {
             let stdout = stdout_task.await.unwrap_or_default();
             let stderr = stderr_task.await.unwrap_or_default();
-            Ok(std::process::Output {
-                status,
-                stdout,
-                stderr,
-            })
+            check_mpc_exit(
+                &protocol_binary,
+                std::process::Output {
+                    status,
+                    stdout,
+                    stderr,
+                },
+            )
         }
         Ok(Err(e)) => Err(MarketError::Process(format!(
             "Failed to execute {protocol_binary}: {e}"
@@ -252,6 +289,58 @@ pub(crate) async fn spawn_mpc_party(
             )))
         }
     }
+}
+
+/// Treat a non-zero MP-SPDZ exit as an MPC failure (with the stderr tail),
+/// so callers never report a crashed/aborted run as a completed MPC.
+fn check_mpc_exit(
+    protocol_binary: &str,
+    output: std::process::Output,
+) -> MarketResult<std::process::Output> {
+    if output.status.success() {
+        return Ok(output);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let lines: Vec<&str> = stderr.lines().collect();
+    let tail = lines[lines.len().saturating_sub(10)..].join("\n");
+    error!("{protocol_binary} exited with {}:\n{tail}", output.status);
+    Err(MarketError::Mpc(format!(
+        "{protocol_binary} exited with {}: {}",
+        output.status,
+        lines.last().copied().unwrap_or("")
+    )))
+}
+
+/// Build the `BENCH: mpc_complete` JSON payload. Metrics MP-SPDZ did not
+/// report are emitted as JSON `null` (an empty CSV cell downstream), never as
+/// numeric sentinels that would pollute aggregates.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mpc_complete_bench_json(
+    party_id: usize,
+    mpc_wall_secs: f64,
+    perf: &MpcPerfMetrics,
+    tunnel_bytes: (u64, u64),
+    app_calls: (u64, u64),
+) -> String {
+    let f = |v: Option<f64>, decimals: usize| {
+        v.map_or_else(|| "null".to_string(), |x| format!("{x:.decimals$}"))
+    };
+    let rounds = perf
+        .rounds
+        .map_or_else(|| "null".to_string(), |r| r.to_string());
+    format!(
+        "{{\"event\":\"mpc_complete\",\"party_id\":{party_id},\"mpc_wall_secs\":{mpc_wall_secs:.2},\
+         \"mpc_self_secs\":{},\"data_sent_mb\":{},\"rounds\":{rounds},\"global_data_mb\":{},\
+         \"tunnel_bytes_sent\":{},\"tunnel_bytes_recv\":{},\
+         \"app_calls_sent\":{},\"app_calls_recv\":{}}}",
+        f(perf.time_secs, 2),
+        f(perf.data_sent_mb, 3),
+        f(perf.global_data_mb, 3),
+        tunnel_bytes.0,
+        tunnel_bytes.1,
+        app_calls.0,
+        app_calls.1,
+    )
 }
 
 /// Parse seller (party 0) MPC output to extract the winner party ID and winning bid.
@@ -446,6 +535,110 @@ impl Drop for MpcCleanupGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn output_with_status(raw: i32, stderr: &str) -> std::process::Output {
+        use std::os::unix::process::ExitStatusExt;
+        std::process::Output {
+            status: std::process::ExitStatus::from_raw(raw),
+            stdout: Vec::new(),
+            stderr: stderr.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn test_check_mpc_exit_nonzero_is_mpc_error() {
+        // raw wait status 256 == exit code 1
+        let result = check_mpc_exit("mascot-party.x", output_with_status(256, "boom\nfatal"));
+        match result {
+            Err(MarketError::Mpc(msg)) => assert!(msg.contains("fatal"), "{msg}"),
+            other => panic!("expected Mpc error, got {other:?}"),
+        }
+        // Killed by signal (SIGKILL) is also a failure.
+        assert!(check_mpc_exit("mascot-party.x", output_with_status(9, "")).is_err());
+    }
+
+    #[test]
+    fn test_check_mpc_exit_zero_is_ok() {
+        assert!(check_mpc_exit("mascot-party.x", output_with_status(0, "")).is_ok());
+    }
+
+    #[test]
+    fn test_mpc_complete_bench_json_missing_metrics_are_null() {
+        let json = mpc_complete_bench_json(0, 1.5, &MpcPerfMetrics::default(), (10, 20), (3, 4));
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["event"], "mpc_complete");
+        assert!(v["mpc_self_secs"].is_null());
+        assert!(v["data_sent_mb"].is_null());
+        assert!(v["rounds"].is_null());
+        assert!(v["global_data_mb"].is_null());
+        assert_eq!(v["mpc_wall_secs"].as_f64(), Some(1.5));
+        assert_eq!(v["tunnel_bytes_recv"].as_u64(), Some(20));
+        assert_eq!(v["app_calls_recv"].as_u64(), Some(4));
+    }
+
+    #[test]
+    fn test_mpc_complete_bench_json_present_metrics() {
+        let perf = MpcPerfMetrics {
+            time_secs: Some(8.312),
+            data_sent_mb: Some(1.23),
+            rounds: Some(456),
+            global_data_mb: Some(3.45),
+        };
+        let v: serde_json::Value =
+            serde_json::from_str(&mpc_complete_bench_json(2, 9.0, &perf, (0, 0), (0, 0))).unwrap();
+        assert_eq!(v["mpc_self_secs"].as_f64(), Some(8.31));
+        assert_eq!(v["rounds"].as_u64(), Some(456));
+        assert_eq!(v["global_data_mb"].as_f64(), Some(3.45));
+    }
+
+    #[test]
+    fn test_compiled_program_name_keyed_by_compile_flags() {
+        assert_eq!(
+            compiled_program_name("mascot-party.x", 3),
+            "field-auction_n-3"
+        );
+        assert_eq!(
+            compiled_program_name("shamir-party.x", 5),
+            "field-auction_n-5"
+        );
+        assert_eq!(
+            compiled_program_name("replicated-ring-party.x", 3),
+            "ring64-auction_n-3"
+        );
+        assert_ne!(
+            compiled_program_name("mascot-party.x", 3),
+            compiled_program_name("replicated-ring-party.x", 3)
+        );
+        assert_eq!(
+            compile_args("replicated-ring-party.x", 3),
+            ["-R", "64", "-o", "ring64", "auction_n", "--", "3"]
+        );
+        assert_eq!(
+            compile_args("mascot-party.x", 4),
+            ["-o", "field", "auction_n", "--", "4"]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_spawn_mpc_party_rejects_out_of_range_bid() {
+        for bad in [0, crate::config::MAX_BID + 1] {
+            // Directory does not exist: validation must fail before any spawn.
+            let result = spawn_mpc_party(
+                "/nonexistent-mp-spdz",
+                1,
+                3,
+                std::path::Path::new("HOSTS"),
+                bad,
+                0,
+                1,
+            )
+            .await;
+            assert!(
+                matches!(result, Err(MarketError::Validation(_))),
+                "bid {bad} must be rejected before spawning MP-SPDZ"
+            );
+        }
+    }
 
     #[test]
     fn test_parse_seller_output_valid() {

@@ -55,10 +55,11 @@ async fn test_minimum_bid_value() {
 }
 
 #[tokio::test]
-async fn test_zero_minimum_bid() {
+async fn test_minimum_reserve_bid() {
     let mut harness = MultiPartyHarness::new(3).await;
 
-    let listing = harness.create_listing("Free Start Item", 0, 3600).await;
+    // Reserve 0 is rejected by the listing builder; 1 is the smallest valid reserve.
+    let listing = harness.create_listing("Free Start Item", 1, 3600).await;
 
     harness.place_bid(0, &listing, 1).await;
     harness.place_bid(1, &listing, 2).await; // Winner

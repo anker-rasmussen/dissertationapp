@@ -839,6 +839,11 @@ impl MpcOrchestrator {
         let process_output = match result {
             Ok(output) => output,
             Err(e) => {
+                // Distinct event so the benchmark harness attributes this to
+                // failure_reason=mpc (no mpc_complete line is emitted).
+                info!(
+                    "BENCH: {{\"event\":\"mpc_failed\",\"party_id\":{party_id},\"mpc_wall_secs\":{mpc_wall_secs:.2}}}"
+                );
                 self.active_tunnel_proxies.lock().await.remove(&session_id);
                 self.cleanup_route_manager(listing_key).await;
                 return Err(e);
@@ -850,16 +855,15 @@ impl MpcOrchestrator {
         let perf = parse_mpc_stderr_metrics(&stderr_str);
         let (bytes_sent, bytes_recv) = tunnel_stats.traffic_bytes();
         let (app_calls_sent, app_calls_recv) = tunnel_stats.app_call_counts();
-        let self_secs = perf.time_secs.map_or(-1.0, |v| v);
-        let data_mb = perf.data_sent_mb.map_or(-1.0, |v| v);
-        let rounds = perf.rounds.unwrap_or(0);
-        let global_mb = perf.global_data_mb.map_or(-1.0, |v| v);
         info!(
-            "BENCH: {{\"event\":\"mpc_complete\",\"party_id\":{party_id},\"mpc_wall_secs\":{mpc_wall_secs:.2},\
-             \"mpc_self_secs\":{self_secs:.2},\"data_sent_mb\":{data_mb:.3},\
-             \"rounds\":{rounds},\"global_data_mb\":{global_mb:.3},\
-             \"tunnel_bytes_sent\":{bytes_sent},\"tunnel_bytes_recv\":{bytes_recv},\
-             \"app_calls_sent\":{app_calls_sent},\"app_calls_recv\":{app_calls_recv}}}"
+            "BENCH: {}",
+            super::mpc_execution::mpc_complete_bench_json(
+                party_id,
+                mpc_wall_secs,
+                &perf,
+                (bytes_sent, bytes_recv),
+                (app_calls_sent, app_calls_recv),
+            )
         );
 
         self.process_mpc_result(

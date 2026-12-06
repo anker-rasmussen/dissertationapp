@@ -3,6 +3,8 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 use veilid_core::{KeyPair, RecordKey};
 
+use crate::error::{MarketError, MarketResult};
+
 /// Per-listing bid data: optional (value, nonce), optional DHT record key,
 /// and optional owner keypair for writing to the bid DHT record later.
 /// The value/nonce are `None` until the actual bid is placed via `store_bid()`.
@@ -43,6 +45,41 @@ impl BidStorage {
                 owner_keypair: None,
             })
             .value = Some((value, nonce));
+    }
+
+    /// Error returned when a second bid is attempted on the same listing.
+    pub fn already_bid_error(listing_key: &RecordKey) -> MarketError {
+        MarketError::Validation(format!(
+            "A bid has already been placed on listing {listing_key}; re-bidding is not supported"
+        ))
+    }
+
+    /// Atomically record a placed bid's value/nonce and DHT bid record key.
+    ///
+    /// Refuses with a `Validation` error if a bid key is already committed
+    /// for this listing: overwriting the local value/nonce would no longer
+    /// match the first `BidRecord` commitment that peers and the seller's
+    /// registry keep (both dedup by bidder), breaking verification.
+    pub async fn commit_bid(
+        &self,
+        listing_key: &RecordKey,
+        value: u64,
+        nonce: [u8; 32],
+        bid_key: &RecordKey,
+    ) -> MarketResult<()> {
+        let mut bids = self.bids.write().await;
+        let entry = bids.entry(listing_key.clone()).or_insert_with(|| BidEntry {
+            value: None,
+            bid_key: None,
+            owner_keypair: None,
+        });
+        if entry.bid_key.is_some() {
+            return Err(Self::already_bid_error(listing_key));
+        }
+        entry.value = Some((value, nonce));
+        entry.bid_key = Some(bid_key.clone());
+        drop(bids);
+        Ok(())
     }
 
     /// Store the bid record key for later coordination
@@ -126,6 +163,46 @@ mod tests {
 
         let result = storage.get_bid(&listing_key).await;
         assert_eq!(result, Some((bid_value, nonce)));
+    }
+
+    #[tokio::test]
+    async fn test_commit_bid_refuses_second_bid() {
+        let storage = BidStorage::new();
+        let listing_key = make_test_record_key(10);
+        let first_key = make_test_record_key(11);
+        storage
+            .commit_bid(&listing_key, 100, [1u8; 32], &first_key)
+            .await
+            .unwrap();
+
+        let second = storage
+            .commit_bid(&listing_key, 200, [2u8; 32], &make_test_record_key(12))
+            .await;
+        assert!(matches!(second, Err(MarketError::Validation(_))));
+
+        // First bid's value, nonce and key are preserved for verification.
+        assert_eq!(storage.get_bid(&listing_key).await, Some((100, [1u8; 32])));
+        assert_eq!(storage.get_bid_key(&listing_key).await, Some(first_key));
+    }
+
+    #[tokio::test]
+    async fn test_commit_bid_independent_per_listing() {
+        let storage = BidStorage::new();
+        for i in 20..23 {
+            storage
+                .commit_bid(
+                    &make_test_record_key(i),
+                    i,
+                    [0u8; 32],
+                    &make_test_record_key(i + 100),
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            storage.get_bid(&make_test_record_key(21)).await,
+            Some((21, [0u8; 32]))
+        );
     }
 
     #[tokio::test]

@@ -26,6 +26,11 @@ impl AuctionCoordinator {
             listing_key, bidder
         );
 
+        if self.logic.is_bid_announcement_too_late(&listing_key).await {
+            warn!("Rejecting bid announcement for listing {listing_key} from {bidder}: auction closed");
+            return Ok(());
+        }
+
         if !self
             .validate_bid_announcement_signer(&listing_key, &bidder, &bid_record_key, signer)
             .await?
@@ -49,16 +54,17 @@ impl AuctionCoordinator {
 
             self.dht
                 .read_modify_write_subkey(&record, subkeys::BID_ANNOUNCEMENTS, |existing| {
-                    let mut registry = existing
-                        .and_then(|d| BidAnnouncementRegistry::from_bytes(&d).ok())
-                        .unwrap_or_else(BidAnnouncementRegistry::new);
-                    registry.add(bidder.clone(), bid_record_key.clone(), timestamp);
+                    let (bytes, count) = BidAnnouncementRegistry::add_to_encoded(
+                        existing,
+                        bidder.clone(),
+                        bid_record_key.clone(),
+                        timestamp,
+                    )?;
                     info!(
                         "Updated DHT bid registry for listing {}, now has {} announcements",
-                        listing_key,
-                        registry.announcements.len()
+                        listing_key, count
                     );
-                    registry.to_bytes()
+                    Ok(bytes)
                 })
                 .await?;
         }

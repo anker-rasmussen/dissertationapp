@@ -297,7 +297,11 @@ impl<T: TimeProvider> ListingBuilder<T> {
             decryption_key: self
                 .decryption_key
                 .ok_or_else(|| missing("decryption_key"))?,
-            reserve_price: self.reserve_price.ok_or_else(|| missing("reserve_price"))?,
+            reserve_price: {
+                let price = self.reserve_price.ok_or_else(|| missing("reserve_price"))?;
+                super::validate_bid_amount("reserve price", price)?;
+                price
+            },
             auction_end: created_at
                 + self
                     .auction_duration_secs
@@ -343,6 +347,24 @@ mod tests {
         assert_eq!(listing.created_at, 1000);
         assert_eq!(listing.auction_end, 4600); // 1000 + 3600
         assert_eq!(listing.status, ListingStatus::Active);
+    }
+
+    #[test]
+    fn test_listing_builder_rejects_out_of_range_reserve() {
+        for bad in [0, crate::config::MAX_BID + 1] {
+            let result = Listing::builder_with_time(MockTime::new(1000))
+                .key(make_test_key())
+                .seller(make_test_pubkey())
+                .title("Test")
+                .encrypted_content(vec![1], [0u8; 12], "key".to_string())
+                .reserve_price(bad)
+                .auction_duration(3600)
+                .build();
+            assert!(
+                matches!(result, Err(MarketError::Validation(_))),
+                "reserve {bad} should be rejected"
+            );
+        }
     }
 
     #[test]

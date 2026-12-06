@@ -471,16 +471,17 @@ impl AuctionCoordinator {
                     &record,
                     subkeys::BID_ANNOUNCEMENTS,
                     |existing| {
-                        let mut registry = existing
-                            .and_then(|d| BidAnnouncementRegistry::from_bytes(&d).ok())
-                            .unwrap_or_else(BidAnnouncementRegistry::new);
-                        registry.add(bidder.clone(), bid_record_key.clone(), timestamp);
+                        let (bytes, count) = BidAnnouncementRegistry::add_to_encoded(
+                            existing,
+                            bidder.clone(),
+                            bid_record_key.clone(),
+                            timestamp,
+                        )?;
                         info!(
                             "Added our own bid to DHT registry for listing {}, now has {} announcements",
-                            lk,
-                            registry.announcements.len()
+                            lk, count
                         );
-                        registry.to_bytes()
+                        Ok(bytes)
                     },
                 )
                 .await?;

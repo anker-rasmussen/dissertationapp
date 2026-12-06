@@ -558,6 +558,11 @@ pub fn ListingBrowser(
                     }
                 };
 
+                if let Err(e) = market::validate_bid_amount("Bid", amount) {
+                    bid_result.set(format!("Error: {e}"));
+                    return;
+                }
+
                 if amount < listing.reserve_price {
                     bid_result.set(format!(
                         "Error: Bid must be at least {}",
