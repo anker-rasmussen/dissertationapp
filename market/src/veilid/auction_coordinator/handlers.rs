@@ -387,20 +387,27 @@ impl AuctionCoordinator {
             .verify_winner_reveal(&listing_key, &winner, bid_value, &nonce)
             .await;
 
-        // Store verification result
-        {
+        // Store verification result; only the first success delivers the key
+        // (duplicate reveals arrive after cleanup_route_manager already ran).
+        let deliver_key = {
             let mut verifications = self.mpc.pending_verifications().lock().await;
             if let Some(state) = verifications.get_mut(&listing_key) {
-                state.verified = Some(verified);
+                state.record_verification(verified)
             } else {
                 warn!(
                     "No pending verification entry for listing {} - result dropped",
                     listing_key
                 );
+                false
             }
-        }
+        };
 
-        if verified {
+        if verified && !deliver_key {
+            debug!(
+                "Duplicate WinnerBidReveal for listing {} - key already being delivered",
+                listing_key
+            );
+        } else if verified {
             info!(
                 "Winner bid VERIFIED for listing {} - sending decryption key immediately",
                 listing_key
@@ -423,6 +430,15 @@ impl AuctionCoordinator {
                             .await
                         {
                             error!("Failed to send decryption key to winner: {}", e);
+                            // Let a later (re-sent) reveal retry delivery.
+                            if let Some(state) = mpc
+                                .pending_verifications()
+                                .lock()
+                                .await
+                                .get_mut(&listing_key)
+                            {
+                                state.verified = None;
+                            }
                         } else {
                             mpc.set_auction_phase(
                                 &listing_key,

@@ -38,6 +38,24 @@ pub(crate) struct VerificationState {
     pub verified: Option<bool>,
 }
 
+impl VerificationState {
+    /// Record the outcome of verifying a `WinnerBidReveal`.
+    ///
+    /// Returns `true` only for the first successful verification, i.e. when
+    /// the caller should deliver the decryption key.  Duplicate reveals
+    /// (redelivered AppCalls, the winner answering repeated challenges) are
+    /// no-ops once verified, so the key is not re-sent after the route
+    /// manager was already cleaned up, and a later bad reveal cannot
+    /// overwrite an earlier success.
+    pub fn record_verification(&mut self, verified: bool) -> bool {
+        if self.verified == Some(true) {
+            return false;
+        }
+        self.verified = Some(verified);
+        verified
+    }
+}
+
 impl MpcOrchestrator {
     /// Handle seller (party 0) MPC result: parse output, store verification, send challenge.
     pub(crate) async fn handle_seller_mpc_result(
@@ -254,6 +272,34 @@ mod tests {
         hasher.update(bid_value.to_le_bytes());
         hasher.update(nonce);
         hasher.finalize().into()
+    }
+
+    fn pending_state() -> VerificationState {
+        VerificationState {
+            winner_pubkey: crate::mocks::make_test_public_key(3),
+            mpc_winning_bid: 100,
+            winner_commitment: None,
+            verified: None,
+        }
+    }
+
+    #[test]
+    fn record_verification_delivers_key_only_once() {
+        let mut state = pending_state();
+        assert!(state.record_verification(true));
+        // Duplicate reveal: already verified, do not send the key again.
+        assert!(!state.record_verification(true));
+        // A later bad reveal cannot revoke the success.
+        assert!(!state.record_verification(false));
+        assert_eq!(state.verified, Some(true));
+    }
+
+    #[test]
+    fn record_verification_failure_then_success() {
+        let mut state = pending_state();
+        assert!(!state.record_verification(false));
+        assert_eq!(state.verified, Some(false));
+        assert!(state.record_verification(true));
     }
 
     #[test]
