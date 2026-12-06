@@ -162,6 +162,9 @@ pub const WINNER_REVEAL_TIMEOUT_SECS: u64 = 20;
 /// Retry interval when sending challenges / reveals.
 pub const WINNER_REVEAL_RETRY_SECS: u64 = 1;
 
+/// Max seller challenges buffered while our own MPC result is pending.
+pub const MAX_EARLY_CHALLENGES: usize = 64;
+
 /// Monitoring loop poll interval (seconds).
 pub const MONITOR_POLL_INTERVAL_SECS: u64 = 5;
 

@@ -5,10 +5,11 @@ use tracing::{debug, error, info, warn};
 use veilid_core::{PublicKey, RecordKey};
 
 use super::bid_announcement::AuctionMessage;
+use super::listing_ops::ListingOperations;
 use super::mpc_execution::MpcResultContract;
 use super::mpc_orchestrator::{AuctionPhase, MpcOrchestrator};
 use crate::config::now_unix;
-use crate::error::MarketResult;
+use crate::error::{MarketError, MarketResult};
 use crate::marketplace::BidIndex;
 
 /// Verify a bid commitment against the revealed bid value and nonce.
@@ -131,8 +132,14 @@ impl MpcOrchestrator {
         let i_won = result.i_won.unwrap_or(false);
 
         if i_won {
-            info!("I won - waiting for seller's challenge (WinnerDecryptionRequest)");
-            self.mark_expected_winner(listing_key).await;
+            if self.mark_expected_winner(listing_key).await {
+                info!("I won - answering seller challenge that arrived before our MPC result");
+                if let Err(e) = self.send_bid_reveal_to_seller(listing_key).await {
+                    error!("Failed responding to buffered challenge for {listing_key}: {e}");
+                }
+            } else {
+                info!("I won - waiting for seller's challenge (WinnerDecryptionRequest)");
+            }
         } else {
             info!("I lost - cleaning up route manager");
             self.clear_expected_winner(listing_key).await;
@@ -198,6 +205,56 @@ impl MpcOrchestrator {
         }
 
         result
+    }
+
+    /// Answer the seller's challenge: send our `WinnerBidReveal` (bid value +
+    /// commitment nonce) to the seller via their MPC route.
+    pub(crate) async fn send_bid_reveal_to_seller(
+        &self,
+        listing_key: &RecordKey,
+    ) -> MarketResult<()> {
+        let Some((bid_value, nonce)) = self.bid_storage.get_bid(listing_key).await else {
+            let has_bid_key = self.bid_storage.get_bid_key(listing_key).await.is_some();
+            return Err(MarketError::NotFound(format!(
+                "local bid value/nonce missing for {listing_key} (bid key present: {has_bid_key})"
+            )));
+        };
+
+        let listing_ops = ListingOperations::new(self.dht.clone());
+        let seller_pubkey = match listing_ops.get_listing(listing_key).await {
+            Ok(Some(listing)) => {
+                debug!("Resolved seller pubkey from listing for {listing_key}");
+                listing.seller
+            }
+            Ok(None) => {
+                return Err(MarketError::NotFound(format!(
+                    "Listing missing while sending reveal for {listing_key}"
+                )));
+            }
+            Err(e) => {
+                return Err(MarketError::Network(format!(
+                    "Failed to resolve listing for reveal on {listing_key}: {e}"
+                )));
+            }
+        };
+
+        let message = AuctionMessage::winner_bid_reveal(
+            listing_key.clone(),
+            self.my_node_id.clone(),
+            bid_value,
+            nonce,
+            now_unix(),
+        );
+        let data = message.to_signed_bytes(&self.signing_key)?;
+
+        self.send_via_mpc_route(
+            listing_key,
+            &seller_pubkey,
+            data,
+            std::time::Duration::from_secs(crate::config::WINNER_REVEAL_TIMEOUT_SECS),
+            "WinnerBidReveal",
+        )
+        .await
     }
 
     /// Send WinnerDecryptionRequest challenge to winner via their MPC route.

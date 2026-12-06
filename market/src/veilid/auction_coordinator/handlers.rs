@@ -7,10 +7,10 @@ use veilid_core::{PublicKey, RecordKey, RouteBlob};
 use ed25519_dalek::VerifyingKey;
 
 use super::{AuctionCoordinator, BufferedMpcSignal};
-use crate::config::{self, now_unix, subkeys};
-use crate::error::{MarketError, MarketResult};
+use crate::config::{now_unix, subkeys};
+use crate::error::MarketResult;
 
-use super::super::bid_announcement::{AuctionMessage, BidAnnouncementRegistry};
+use super::super::bid_announcement::BidAnnouncementRegistry;
 
 impl AuctionCoordinator {
     pub(super) async fn handle_bid_announcement(
@@ -95,104 +95,27 @@ impl AuctionCoordinator {
             return Ok(());
         }
 
-        if !self.mpc.is_expected_winner(&listing_key).await {
-            warn!("Rejecting challenge for listing {listing_key}: node is not expected winner");
+        if !self.mpc.accept_or_buffer_challenge(&listing_key).await {
+            // Our MP-SPDZ may not have exited yet.  The seller already gets
+            // its ACK and will not re-send, so the challenge is buffered and
+            // answered from mark_expected_winner once we know we won.
+            info!("Buffering challenge for listing {listing_key}: not (yet) the expected winner");
             return Ok(());
         }
         info!("Challenge accepted for listing {listing_key}: node is expected winner");
 
-        let Some((bid_value, nonce)) = self.mpc.bid_storage().get_bid(&listing_key).await else {
-            let has_bid_key = self
-                .mpc
-                .bid_storage()
-                .get_bid_key(&listing_key)
-                .await
-                .is_some();
-            warn!(
-                "Cannot respond to challenge for listing {listing_key}: local bid value/nonce missing (bid key present: {has_bid_key})"
-            );
-            return Ok(());
-        };
-        debug!("Responding to challenge for listing {listing_key} with bid reveal");
         // Detached: this handler runs in the sequential update dispatcher and
         // the send blocks on an app_call round trip. Sending inline deadlocks
         // with the seller (whose own dispatcher is blocked sending us the
         // decryption key) until both sides' RPC timeouts fire, adding a
         // constant ~20s to every auction.
-        {
-            let dht = self.dht.clone();
-            let mpc = Arc::clone(&self.mpc);
-            let signing_key = self.signing_key.clone();
-            let my_node_id = self.my_node_id.clone();
-            let listing_key = listing_key.clone();
-            tokio::spawn(async move {
-                if let Err(e) = Self::send_bid_reveal_to_seller(
-                    dht,
-                    mpc,
-                    signing_key,
-                    my_node_id,
-                    &listing_key,
-                    bid_value,
-                    nonce,
-                )
-                .await
-                {
-                    error!("Failed responding to challenge for listing {listing_key}: {e}");
-                }
-            });
-        }
+        let mpc = Arc::clone(&self.mpc);
+        tokio::spawn(async move {
+            if let Err(e) = mpc.send_bid_reveal_to_seller(&listing_key).await {
+                error!("Failed responding to challenge for listing {listing_key}: {e}");
+            }
+        });
         Ok(())
-    }
-
-    /// Send a WinnerBidReveal to the seller via their MPC route.
-    ///
-    /// Associated function over cloned components so it can run detached
-    /// from the update dispatcher (see `handle_winner_decryption_request`).
-    async fn send_bid_reveal_to_seller(
-        dht: super::super::dht::DHTOperations,
-        mpc: Arc<super::super::mpc_orchestrator::MpcOrchestrator>,
-        signing_key: ed25519_dalek::SigningKey,
-        my_node_id: PublicKey,
-        listing_key: &RecordKey,
-        bid_value: u64,
-        nonce: [u8; 32],
-    ) -> MarketResult<()> {
-        let listing_ops = super::super::listing_ops::ListingOperations::new(dht);
-        let seller_pubkey = match listing_ops.get_listing(listing_key).await {
-            Ok(Some(listing)) => {
-                debug!("Resolved seller pubkey from listing for {listing_key}");
-                listing.seller
-            }
-            Ok(None) => {
-                return Err(MarketError::NotFound(format!(
-                    "Listing missing while sending reveal for {listing_key}"
-                )));
-            }
-            Err(e) => {
-                return Err(MarketError::Network(format!(
-                    "Failed to resolve listing for reveal on {listing_key}: {e}"
-                )));
-            }
-        };
-
-        let message = AuctionMessage::winner_bid_reveal(
-            listing_key.clone(),
-            my_node_id,
-            bid_value,
-            nonce,
-            now_unix(),
-        );
-
-        let data = message.to_signed_bytes(&signing_key)?;
-
-        mpc.send_via_mpc_route(
-            listing_key,
-            &seller_pubkey,
-            data,
-            std::time::Duration::from_secs(config::WINNER_REVEAL_TIMEOUT_SECS),
-            "WinnerBidReveal",
-        )
-        .await
     }
 
     pub(super) async fn handle_decryption_hash_transfer(

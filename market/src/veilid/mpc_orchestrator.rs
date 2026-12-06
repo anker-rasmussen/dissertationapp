@@ -117,6 +117,12 @@ pub struct MpcOrchestrator {
     pub(crate) pending_verifications: VerificationMap,
     /// Listings where this node is the expected winner (set from bidder MPC output).
     pub(crate) expected_winner_listings: Arc<Mutex<HashSet<RecordKey>>>,
+    /// Seller challenges (already signer-validated) that arrived before our
+    /// own MPC result marked us as the expected winner.  Replayed by
+    /// `mark_expected_winner`.  Guarded by `expected_winner_listings`
+    /// (always locked after it) so check-or-buffer and mark-and-drain are
+    /// atomic with respect to each other.
+    early_challenges: Arc<Mutex<HashSet<RecordKey>>>,
     /// Listings currently in MPC route-exchange / execution flow.
     pub(crate) active_auctions: Arc<Mutex<HashSet<RecordKey>>>,
     /// MPC messages that arrived before the tunnel proxy was created,
@@ -165,6 +171,7 @@ impl MpcOrchestrator {
             route_managers: Arc::new(Mutex::new(HashMap::new())),
             pending_verifications: Arc::new(Mutex::new(HashMap::new())),
             expected_winner_listings: Arc::new(Mutex::new(HashSet::new())),
+            early_challenges: Arc::new(Mutex::new(HashSet::new())),
             active_auctions: Arc::new(Mutex::new(HashSet::new())),
             pending_mpc_messages: Arc::new(Mutex::new(HashMap::new())),
             needs_route_refresh: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -230,19 +237,43 @@ impl MpcOrchestrator {
     }
 
     /// Mark a listing where this node is the expected winner.
-    pub async fn mark_expected_winner(&self, listing_key: &RecordKey) {
-        self.expected_winner_listings
-            .lock()
-            .await
-            .insert(listing_key.clone());
+    ///
+    /// Returns `true` if a seller challenge arrived earlier (before our MPC
+    /// result) and was buffered; the caller must answer it now since the
+    /// seller already got its ACK and will not re-send.
+    pub async fn mark_expected_winner(&self, listing_key: &RecordKey) -> bool {
+        let mut expected = self.expected_winner_listings.lock().await;
+        expected.insert(listing_key.clone());
+        let had_early = self.early_challenges.lock().await.remove(listing_key);
+        drop(expected);
+        had_early
+    }
+
+    /// Returns `true` if we are the expected winner for the listing;
+    /// otherwise buffers the (already signer-validated) challenge so
+    /// `mark_expected_winner` can replay it once our MPC result arrives.
+    pub async fn accept_or_buffer_challenge(&self, listing_key: &RecordKey) -> bool {
+        let expected = self.expected_winner_listings.lock().await;
+        if expected.contains(listing_key) {
+            return true;
+        }
+        let mut early = self.early_challenges.lock().await;
+        if early.len() < config::MAX_EARLY_CHALLENGES {
+            early.insert(listing_key.clone());
+        } else {
+            warn!("Early challenge buffer full; dropping challenge for {listing_key}");
+        }
+        drop(early);
+        drop(expected);
+        false
     }
 
     /// Clear expected-winner state for a listing.
     pub async fn clear_expected_winner(&self, listing_key: &RecordKey) {
-        self.expected_winner_listings
-            .lock()
-            .await
-            .remove(listing_key);
+        let mut expected = self.expected_winner_listings.lock().await;
+        expected.remove(listing_key);
+        self.early_challenges.lock().await.remove(listing_key);
+        drop(expected);
     }
 
     /// Returns whether this node is the expected winner for the listing.
@@ -1560,5 +1591,56 @@ impl MpcOrchestrator {
 
     pub const fn dht(&self) -> &DHTOperations {
         &self.dht
+    }
+}
+
+#[cfg(test)]
+mod early_challenge_tests {
+    use super::*;
+    use crate::mocks::{make_test_public_key, make_test_record_key, OfflineVeilid};
+
+    fn offline_orchestrator(veilid: &OfflineVeilid) -> MpcOrchestrator {
+        MpcOrchestrator::new(
+            veilid.api.clone(),
+            DHTOperations::new(veilid.api.clone()),
+            make_test_public_key(1),
+            BidStorage::new(),
+            0,
+            SigningKey::from_bytes(&[9u8; 32]),
+        )
+    }
+
+    #[tokio::test]
+    async fn early_challenge_is_replayed_when_marked_winner() {
+        let veilid = OfflineVeilid::start().await;
+        let mpc = offline_orchestrator(&veilid);
+        let listing = make_test_record_key(1);
+
+        // Challenge arrives before our MP-SPDZ exited: buffered, not answered.
+        assert!(!mpc.accept_or_buffer_challenge(&listing).await);
+        // Our MPC result marks us winner: the buffered challenge is handed back.
+        assert!(mpc.mark_expected_winner(&listing).await);
+        // ...exactly once.
+        assert!(!mpc.mark_expected_winner(&listing).await);
+        // Later challenges are answered directly.
+        assert!(mpc.accept_or_buffer_challenge(&listing).await);
+        drop(mpc);
+        veilid.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn no_replay_without_challenge_and_clear_drops_buffer() {
+        let veilid = OfflineVeilid::start().await;
+        let mpc = offline_orchestrator(&veilid);
+        let won = make_test_record_key(1);
+        let lost = make_test_record_key(2);
+
+        assert!(!mpc.mark_expected_winner(&won).await);
+
+        assert!(!mpc.accept_or_buffer_challenge(&lost).await);
+        mpc.clear_expected_winner(&lost).await;
+        assert!(!mpc.mark_expected_winner(&lost).await);
+        drop(mpc);
+        veilid.shutdown().await;
     }
 }
