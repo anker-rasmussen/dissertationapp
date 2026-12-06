@@ -552,6 +552,7 @@ mod tests {
             veilid.api.clone(),
             DHTOperations::new(veilid.api.clone()),
             make_test_public_key(1),
+            ed25519_dalek::SigningKey::generate(&mut rand::thread_rng()),
             BidStorage::new(),
             0,
             "unit-test-network",

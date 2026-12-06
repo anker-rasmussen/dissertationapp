@@ -121,23 +121,32 @@ pub struct AuctionCoordinator {
 impl AuctionCoordinator {
     /// Create a new coordinator bound to a Veilid node.
     ///
-    /// Generates an Ed25519 signing key for message authentication, initialises
+    /// `signing_key` must be the node's identity key
+    /// ([`VeilidNode::identity_signing_key`](crate::VeilidNode::identity_signing_key)),
+    /// so that `my_node_id` is its public half and peers can bind our
+    /// envelopes to our identity (see `veilid/identity.rs`).  Initialises
     /// the embedded [`MpcOrchestrator`] and [`AuctionLogic`], and sets up DHT
     /// registry operations scoped to the given `network_key`.
     pub fn new(
         api: VeilidAPI,
         dht: DHTOperations,
         my_node_id: PublicKey,
+        signing_key: SigningKey,
         bid_storage: BidStorage,
         node_offset: u16,
         network_key: &str,
         shutdown: CancellationToken,
     ) -> Self {
-        let signing_key = SigningKey::generate(&mut rand::thread_rng());
-        info!(
-            "Generated Ed25519 signing key: {}",
-            hex::encode(signing_key.verifying_key().to_bytes())
-        );
+        if !super::identity::signer_is_identity(
+            &my_node_id,
+            &signing_key.verifying_key().to_bytes(),
+        ) {
+            warn!(
+                "Signing key {} is not node identity {}: peers will reject our messages",
+                hex::encode(signing_key.verifying_key().to_bytes()),
+                my_node_id
+            );
+        }
 
         let mpc = Arc::new(MpcOrchestrator::new(
             api.clone(),

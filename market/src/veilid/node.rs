@@ -76,6 +76,9 @@ pub struct VeilidNode {
     /// Whether to use insecure (unencrypted) protected storage.
     /// Defaults to `false` for production safety; set to `true` for devnet/test.
     insecure_storage: bool,
+    /// Ed25519 keypair used as this node's VLD0 Veilid identity *and* as the
+    /// market signing key, so node ID == envelope signer (identity binding).
+    identity: ed25519_dalek::SigningKey,
     update_tx: mpsc::Sender<VeilidUpdate>,
     update_rx: Option<mpsc::Receiver<VeilidUpdate>>,
 }
@@ -90,9 +93,16 @@ impl VeilidNode {
             data_dir,
             devnet_config: None,
             insecure_storage: config.insecure_storage,
+            identity: ed25519_dalek::SigningKey::generate(&mut rand::thread_rng()),
             update_tx,
             update_rx: Some(update_rx),
         }
+    }
+
+    /// The signing key whose public half is this node's VLD0 node ID; pass it
+    /// to [`AuctionCoordinator::new`](crate::AuctionCoordinator::new).
+    pub const fn identity_signing_key(&self) -> &ed25519_dalek::SigningKey {
+        &self.identity
     }
 
     /// Configure this node to connect to the local devnet (requires LD_PRELOAD).
@@ -136,7 +146,7 @@ impl VeilidNode {
         })?;
 
         // Build network config based on whether we're connecting to devnet
-        let network_config = if let Some(devnet) = &self.devnet_config {
+        let mut network_config = if let Some(devnet) = &self.devnet_config {
             // Calculate our port and addresses.
             // Two modes:
             //   1. listen_addr/public_addr overridden → tailnet mode (real IPs, no libipspoof)
@@ -202,6 +212,11 @@ impl VeilidNode {
             info!("Configuring for public Veilid network");
             VeilidConfigNetwork::default()
         };
+
+        // Our node identity is the market signing key (see identity.rs).
+        let (public_keys, secret_keys) = super::identity::node_identity_keys(&self.identity);
+        network_config.routing_table.public_keys = public_keys;
+        network_config.routing_table.secret_keys = secret_keys;
 
         // For devnet, disable capabilities not needed by market nodes.
         // RELAY is left enabled so safe routing works (all 19 regular devnet

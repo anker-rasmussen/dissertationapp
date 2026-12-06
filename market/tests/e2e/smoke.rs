@@ -165,6 +165,7 @@ async fn test_e2e_smoke_coordinator_local_registration() {
                 api1,
                 dht1.clone(),
                 node1_id.clone(),
+                node1.node.identity_signing_key().clone(),
                 BidStorage::new(),
                 node1.offset,
                 market::config::DEFAULT_NETWORK_KEY,

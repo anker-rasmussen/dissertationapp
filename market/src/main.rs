@@ -248,6 +248,7 @@ fn main() -> MarketResult<()> {
                 api,
                 dht,
                 my_node_id,
+                node.identity_signing_key().clone(),
                 bid_storage,
                 config.node_offset,
                 &network_key,

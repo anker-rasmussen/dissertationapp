@@ -218,6 +218,7 @@ async fn main() {
         api,
         dht.clone(),
         my_node_id,
+        node.identity_signing_key().clone(),
         bid_storage.clone(),
         offset,
         &network_key,

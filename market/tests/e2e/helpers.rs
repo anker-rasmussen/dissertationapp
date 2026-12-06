@@ -425,6 +425,7 @@ impl E2EParticipant {
             api,
             dht,
             node_id,
+            node.node.identity_signing_key().clone(),
             bid_storage.clone(),
             offset,
             market::config::DEFAULT_NETWORK_KEY,
