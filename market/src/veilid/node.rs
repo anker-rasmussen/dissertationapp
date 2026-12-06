@@ -12,8 +12,8 @@ use parking_lot::RwLock;
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 use veilid_core::{
-    api_startup, VeilidAPI, VeilidConfig, VeilidConfigCapabilities, VeilidConfigDHT,
-    VeilidConfigNetwork, VeilidConfigProtectedStore, VeilidConfigProtocol, VeilidConfigRPC,
+    api_startup, VeilidAPI, VeilidConfig, VeilidConfigAddressType, VeilidConfigCapabilities,
+    VeilidConfigNetwork, VeilidConfigProtectedStore, VeilidConfigProtocol,
     VeilidConfigRoutingTable, VeilidConfigTCP, VeilidConfigTableStore, VeilidConfigUDP,
     VeilidConfigWS, VeilidUpdate, VEILID_CAPABILITY_SIGNAL, VEILID_CAPABILITY_VALIDATE_DIAL_INFO,
 };
@@ -25,6 +25,12 @@ pub struct NodeState {
     pub attachment_state: String,
     pub peer_count: usize,
     pub node_ids: Vec<String>,
+    /// Reliable peers in the routing table (from Attachment updates).
+    pub reliable_peer_count: u64,
+    /// Veilid's smoothed estimate of total reachable network size.
+    pub estimated_network_size: u64,
+    /// Median p75 latency across reliable peers, in milliseconds.
+    pub median_latency_ms: Option<u64>,
 }
 
 /// Configuration for connecting to the local Docker devnet.
@@ -37,8 +43,6 @@ pub struct DevNetConfig {
     pub bootstrap_nodes: Vec<String>,
     /// Port offset from base port 5150 (0=bootstrap, 1-19=devnet nodes, 20+=market instances)
     pub port_offset: u16,
-    /// Routing table limit for over-attached peers.
-    pub limit_over_attached: u32,
     /// Override listen address (e.g., "0.0.0.0" for tailnet). Default: "127.0.0.1".
     pub listen_addr: Option<String>,
     /// Override public address advertised to peers (e.g., "100.64.0.1:5180").
@@ -54,7 +58,6 @@ impl DevNetConfig {
             network_key: config.network_key.clone(),
             bootstrap_nodes: config.bootstrap_nodes.clone(),
             port_offset: config.node_offset,
-            limit_over_attached: config.limit_over_attached,
             listen_addr: config.listen_addr.clone(),
             public_addr: config.public_addr.clone(),
         }
@@ -73,8 +76,6 @@ pub struct VeilidNode {
     /// Whether to use insecure (unencrypted) protected storage.
     /// Defaults to `false` for production safety; set to `true` for devnet/test.
     insecure_storage: bool,
-    /// Veilid RPC timeout in milliseconds (default: 10_000).
-    rpc_timeout_ms: u32,
     update_tx: mpsc::Sender<VeilidUpdate>,
     update_rx: Option<mpsc::Receiver<VeilidUpdate>>,
 }
@@ -89,7 +90,6 @@ impl VeilidNode {
             data_dir,
             devnet_config: None,
             insecure_storage: config.insecure_storage,
-            rpc_timeout_ms: config.rpc_timeout_ms,
             update_tx,
             update_rx: Some(update_rx),
         }
@@ -166,46 +166,31 @@ impl VeilidNode {
             VeilidConfigNetwork {
                 network_key_password: Some(devnet.network_key.clone()),
                 detect_address_changes: Some(false), // Static addresses for devnet
-                rpc: VeilidConfigRPC {
-                    timeout_ms: self.rpc_timeout_ms,
-                    ..Default::default()
-                },
-                dht: VeilidConfigDHT {
-                    get_value_timeout_ms: self.rpc_timeout_ms * 2,
-                    set_value_timeout_ms: self.rpc_timeout_ms * 2,
-                    resolve_node_timeout_ms: self.rpc_timeout_ms * 2,
-                    ..Default::default()
-                },
+                // IPv4 only: devnet addresses are all spoofed 1.2.3.x. Allowing IPv6 lets
+                // connections use the host's real global address, bypassing ipspoof; all
+                // nodes then share one IPv6-prefix address-filter bucket and connection
+                // storms trip its rate limit, stalling replies for tens of seconds.
+                address_types: vec![VeilidConfigAddressType::Ipv4],
                 routing_table: VeilidConfigRoutingTable {
                     bootstrap: devnet.bootstrap_nodes.clone(),
                     bootstrap_keys: vec![], // No signature verification for devnet
-                    // High over-attached limit so nodes accept all peers in large devnets.
-                    // Lower tiers kept small so nodes reach "attached" quickly.
-                    limit_over_attached: 200,
-                    limit_fully_attached: 64,
-                    limit_attached_strong: 32,
-                    limit_attached_good: 16,
-                    limit_attached_weak: 2,
                     ..Default::default()
                 },
                 protocol: VeilidConfigProtocol {
                     udp: VeilidConfigUDP {
                         enabled: true,
-                        socket_pool_size: 0,
                         listen_address: listen_addr.clone(),
                         public_address: Some(public_addr.clone()),
                     },
                     tcp: VeilidConfigTCP {
                         connect: true,
                         listen: true,
-                        max_connections: 32,
                         listen_address: listen_addr.clone(),
                         public_address: Some(public_addr),
                     },
                     ws: VeilidConfigWS {
-                        connect: true,
+                        connect: false, // No WS anywhere in devnet; outbound WS would demand an unsatisfiable relay
                         listen: false, // Disabled in devnet to avoid conflicting with TCP on same port
-                        max_connections: 16,
                         listen_address: listen_addr,
                         path: "ws".to_string(),
                         url: None,
@@ -215,19 +200,7 @@ impl VeilidNode {
             }
         } else {
             info!("Configuring for public Veilid network");
-            VeilidConfigNetwork {
-                rpc: VeilidConfigRPC {
-                    timeout_ms: self.rpc_timeout_ms,
-                    ..Default::default()
-                },
-                dht: VeilidConfigDHT {
-                    get_value_timeout_ms: self.rpc_timeout_ms * 2,
-                    set_value_timeout_ms: self.rpc_timeout_ms * 2,
-                    resolve_node_timeout_ms: self.rpc_timeout_ms * 2,
-                    ..Default::default()
-                },
-                ..Default::default()
-            }
+            VeilidConfigNetwork::default()
         };
 
         // For devnet, disable capabilities not needed by market nodes.
@@ -298,11 +271,21 @@ impl VeilidNode {
                     );
                 }
                 VeilidUpdate::Attachment(attachment) => {
+                    let median_latency_ms = attachment.median_latency.map(|d| d.as_u64() / 1000);
                     let mut s = state.write();
                     s.is_attached = attachment.state.is_attached();
                     s.attachment_state = format!("{:?}", attachment.state);
+                    s.reliable_peer_count = attachment.reliable_peer_count.as_u64();
+                    s.estimated_network_size = attachment.estimated_network_size.as_u64();
+                    s.median_latency_ms = median_latency_ms;
                     drop(s);
-                    info!("Attachment state: {:?}", attachment.state);
+                    info!(
+                        "Attachment state: {:?} (reliable peers: {}, est. network size: {}, median latency: {})",
+                        attachment.state,
+                        attachment.reliable_peer_count,
+                        attachment.estimated_network_size,
+                        median_latency_ms.map_or_else(|| "n/a".to_string(), |ms| format!("{ms}ms")),
+                    );
                 }
                 VeilidUpdate::AppMessage(msg) => {
                     debug!("Received app message: {} bytes", msg.message().len());

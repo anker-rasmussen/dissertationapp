@@ -172,6 +172,14 @@ pub fn NetworkStatus(state: NodeState) -> Element {
         state.node_ids.first().cloned().unwrap_or_default()
     };
 
+    // Veilid's smoothed network-size estimate + median reliable-peer latency.
+    let network_display = {
+        let latency = state
+            .median_latency_ms
+            .map_or_else(String::new, |ms| format!(", ~{ms}ms"));
+        format!("~{} nodes{latency}", state.estimated_network_size)
+    };
+
     rsx! {
         div {
             class: "status-card",
@@ -188,7 +196,10 @@ pub fn NetworkStatus(state: NodeState) -> Element {
                 }
 
                 span { class: "label", "Peers:" }
-                span { "{state.peer_count}" }
+                span { "{state.peer_count} ({state.reliable_peer_count} reliable)" }
+
+                span { class: "label", "Network:" }
+                span { "{network_display}" }
 
                 span { class: "label", "Node ID:" }
                 span {
@@ -360,6 +371,9 @@ pub fn ListingBrowser(
     let mut bid_result = use_signal(String::new);
 
     // Auto-discover listings from registry every 5s.
+    // Auto-selecting the first listing is demo-only behaviour; in interactive
+    // mode (`make run`) the user picks a listing manually.
+    let is_demo = std::env::args().any(|a| a == "--demo-role");
     let registry_state = app_state.clone();
     let _registry_poller = use_resource(move || {
         let state = registry_state.clone();
@@ -373,8 +387,8 @@ pub fn ListingBrowser(
                             current.push((key.clone(), title.clone()));
                         }
                     }
-                    // Auto-select first listing if none selected yet
-                    if browse_key.read().is_empty() {
+                    // Auto-select first listing if none selected yet (demo only).
+                    if is_demo && browse_key.read().is_empty() {
                         if let Some((key, _)) = listings.first() {
                             drop(current);
                             browse_key.set(key.clone());
