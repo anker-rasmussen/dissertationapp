@@ -5,6 +5,7 @@
 
 use crate::error::{MarketError, MarketResult};
 use crate::shared_state::SharedAppState;
+use crate::traits::{SystemTimeProvider, TimeProvider};
 use crate::{
     encrypt_content, generate_key, validate_bid_amount, Bid, BidOperations, BidRecord, BidStorage,
     CatalogEntry, DHTOperations, DhtStore, Listing, ListingOperations, PublicListing,
@@ -161,6 +162,17 @@ pub async fn fetch_listing(dht: &DHTOperations, key_str: &str) -> MarketResult<P
     }
 }
 
+/// Refuse a bid once the listing's deadline has passed (`now >= auction_end`).
+fn ensure_bidding_open(listing: &PublicListing, now: u64) -> MarketResult<()> {
+    if listing.has_ended_at(now) {
+        return Err(MarketError::Validation(format!(
+            "Auction for listing {} closed at {} (now {now}); bid refused",
+            listing.key, listing.auction_end
+        )));
+    }
+    Ok(())
+}
+
 /// Submit a bid on a listing.
 pub async fn submit_bid(
     state: &SharedAppState,
@@ -191,6 +203,14 @@ pub async fn submit_bid(
     {
         return Err(BidStorage::already_bid_error(&listing_record_key));
     }
+
+    // Refuse bids once the auction deadline has passed.
+    let listing_ops = ListingOperations::new(dht.clone());
+    let listing = listing_ops
+        .get_listing(&listing_record_key)
+        .await?
+        .ok_or_else(|| MarketError::NotFound(format!("Listing {listing_key} not found")))?;
+    ensure_bidding_open(&listing, SystemTimeProvider.now_unix())?;
 
     // Create the bid with commitment
     let bid = Bid::new(listing_record_key.clone(), bidder.clone(), amount);
@@ -273,11 +293,8 @@ pub async fn submit_bid(
     }
 
     // Watch listing for deadline
-    let listing_ops = ListingOperations::new(dht.clone());
-    if let Some(listing) = listing_ops.get_listing(&listing_record_key).await? {
-        if let Some(coordinator) = state.coordinator() {
-            coordinator.watch_listing(listing).await;
-        }
+    if let Some(coordinator) = state.coordinator() {
+        coordinator.watch_listing(listing).await;
     }
 
     Ok(format!(
@@ -300,4 +317,42 @@ pub async fn fetch_registry_listings(
 
     let listings = coordinator.fetch_all_listings().await?;
     Ok(listings.into_iter().map(|e| (e.key, e.title)).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mocks::{make_test_public_key, make_test_record_key, MockTime};
+
+    fn listing_ending_at_4600() -> PublicListing {
+        Listing::builder_with_time(MockTime::new(1000))
+            .key(make_test_record_key(1))
+            .seller(make_test_public_key(2))
+            .title("Deadline")
+            .encrypted_content(vec![1], [0u8; 12], "k".to_string())
+            .reserve_price(10)
+            .auction_duration(3600)
+            .build()
+            .unwrap()
+            .to_public()
+    }
+
+    #[test]
+    fn test_ensure_bidding_open_before_deadline() {
+        let listing = listing_ending_at_4600();
+        let time = MockTime::new(4599);
+        assert!(ensure_bidding_open(&listing, time.now_unix()).is_ok());
+    }
+
+    #[test]
+    fn test_ensure_bidding_open_rejects_at_and_after_deadline() {
+        let listing = listing_ending_at_4600();
+        for now in [4600, 4601, 9999] {
+            let time = MockTime::new(now);
+            assert!(matches!(
+                ensure_bidding_open(&listing, time.now_unix()),
+                Err(MarketError::Validation(_))
+            ));
+        }
+    }
 }

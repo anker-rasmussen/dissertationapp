@@ -180,6 +180,15 @@ pub const PEER_ROUTE_WAIT_SECS: u64 = 5;
 /// after an auction deadline fires.  Covers DHT propagation delay.
 pub const BID_DISCOVERY_STABILIZATION_SECS: u64 = 5;
 
+/// How long after a listing's deadline a received bid announcement still counts.
+///
+/// Bids themselves are refused locally once `now >= auction_end`,
+/// but an announcement for a bid placed before the deadline may arrive (or
+/// be retried by the bidder's monitor) slightly later; bid discovery keeps
+/// picking those up for one monitor tick plus the stabilisation window.
+pub const BID_ANNOUNCEMENT_GRACE_SECS: u64 =
+    MONITOR_POLL_INTERVAL_SECS + BID_DISCOVERY_STABILIZATION_SECS;
+
 // --- Retry Limits ---
 
 /// Maximum number of times a failed auction (handle_auction_end) will be

@@ -26,6 +26,11 @@ impl AuctionCoordinator {
             listing_key, bidder
         );
 
+        if self.logic.is_bid_announcement_too_late(&listing_key).await {
+            warn!("Rejecting bid announcement for listing {listing_key} from {bidder}: auction closed");
+            return Ok(());
+        }
+
         if !self
             .validate_bid_announcement_signer(&listing_key, &bidder, &bid_record_key, signer)
             .await?

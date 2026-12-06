@@ -34,8 +34,17 @@ async fn test_bid_announcement_after_deadline() {
     let expired = harness.party(0).auction_logic.get_expired_listings().await;
     assert_eq!(expired.len(), 1);
 
-    // Register a bid after deadline — should still be accepted at storage level
-    // (enforcement happens at auction execution, not at bid registration)
+    // Just past the deadline the announcement is still within the grace
+    // window for in-flight announcements, so the coordinator accepts it...
+    assert!(
+        !harness
+            .party(1)
+            .auction_logic
+            .is_bid_announcement_too_late(&listing.key)
+            .await
+    );
+    // Register a bid after deadline — accepted at storage level (the
+    // coordinator's announcement handler gates on is_bid_announcement_too_late)
     harness
         .party(1)
         .auction_logic
@@ -53,6 +62,16 @@ async fn test_bid_announcement_after_deadline() {
             .get_local_bid_count(&listing.key)
             .await,
         1
+    );
+
+    // ...but once the grace window has elapsed it is rejected.
+    harness.advance_time(market::config::BID_ANNOUNCEMENT_GRACE_SECS);
+    assert!(
+        harness
+            .party(1)
+            .auction_logic
+            .is_bid_announcement_too_late(&listing.key)
+            .await
     );
 }
 

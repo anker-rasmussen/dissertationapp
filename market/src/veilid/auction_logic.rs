@@ -78,6 +78,19 @@ where
             .collect()
     }
 
+    /// Whether a bid announcement for a watched listing arrives too late to
+    /// count: `now >= auction_end + BID_ANNOUNCEMENT_GRACE_SECS`.
+    /// Returns `false` for listings this node is not watching.
+    pub async fn is_bid_announcement_too_late(&self, listing_key: &RecordKey) -> bool {
+        let watched = self.watched_listings.lock().await;
+        let Some(auction_end) = watched.get(listing_key).map(|l| l.auction_end) else {
+            return false;
+        };
+        drop(watched);
+        self.time.now_unix()
+            >= auction_end.saturating_add(crate::config::BID_ANNOUNCEMENT_GRACE_SECS)
+    }
+
     /// Remove a listing from the watch list.
     pub async fn unwatch_listing(&self, key: &RecordKey) {
         let mut watched = self.watched_listings.lock().await;
@@ -478,6 +491,40 @@ mod tests {
         let (value, retrieved_nonce) = logic.get_my_bid(&listing_key).await.unwrap();
         assert_eq!(value, 500);
         assert_eq!(retrieved_nonce, nonce);
+    }
+
+    #[tokio::test]
+    async fn test_bid_announcement_too_late() {
+        let time = MockTime::new(1000);
+        let logic = AuctionLogic::new(
+            MockDht::new(),
+            time.clone(),
+            make_test_public_key(1),
+            BidStorage::new(),
+        );
+        let listing = make_test_listing(&time); // ends at 4600
+        let key = listing.key.clone();
+
+        // Unknown listing: never reported late.
+        time.set(100_000);
+        assert!(!logic.is_bid_announcement_too_late(&key).await);
+
+        logic.watch_listing(listing.to_public()).await;
+        let grace = crate::config::BID_ANNOUNCEMENT_GRACE_SECS;
+        for (now, late) in [
+            (4599, false),
+            (4600, false), // in-flight announcements still count during grace
+            (4600 + grace - 1, false),
+            (4600 + grace, true),
+            (100_000, true),
+        ] {
+            time.set(now);
+            assert_eq!(
+                logic.is_bid_announcement_too_late(&key).await,
+                late,
+                "now={now}"
+            );
+        }
     }
 
     #[tokio::test]
