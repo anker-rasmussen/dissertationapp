@@ -3,7 +3,7 @@ use ed25519_dalek::{Signer, Verifier};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use tokio::sync::Mutex;
-use tracing::warn;
+use tracing::{error, warn};
 use veilid_core::{PublicKey, RecordKey, RouteBlob};
 
 use crate::error::{MarketError, MarketResult};
@@ -150,6 +150,30 @@ impl BidAnnouncementRegistry {
             return;
         }
         self.announcements.push((bidder, bid_record_key, timestamp));
+    }
+
+    /// Read-modify-write transform for the DHT bid registry subkey: decode
+    /// `existing` (if any), add the announcement and re-encode. Returns the
+    /// new bytes and the resulting announcement count.
+    ///
+    /// An existing value that fails to decode is an error (logged), never
+    /// replaced by a fresh registry: that would silently drop every bid
+    /// registered so far. The caller's write is skipped instead.
+    pub fn add_to_encoded(
+        existing: Option<Vec<u8>>,
+        bidder: PublicKey,
+        bid_record_key: RecordKey,
+        timestamp: u64,
+    ) -> MarketResult<(Vec<u8>, usize)> {
+        let mut registry = match existing {
+            Some(data) => Self::from_bytes(&data).map_err(|e| {
+                error!("Bid registry decode failed; leaving it untouched: {e}");
+                e
+            })?,
+            None => Self::new(),
+        };
+        registry.add(bidder, bid_record_key, timestamp);
+        Ok((registry.to_bytes()?, registry.announcements.len()))
     }
 
     pub fn to_bytes(&self) -> MarketResult<Vec<u8>> {
@@ -476,6 +500,53 @@ mod tests {
 
     fn test_record_key() -> RecordKey {
         crate::mocks::dht::make_test_record_key(99)
+    }
+
+    #[test]
+    fn add_to_encoded_starts_fresh_when_absent() {
+        let (bytes, count) =
+            BidAnnouncementRegistry::add_to_encoded(None, test_pubkey(), test_record_key(), 1)
+                .unwrap();
+        assert_eq!(count, 1);
+        let reg = BidAnnouncementRegistry::from_bytes(&bytes).unwrap();
+        assert_eq!(reg.announcements.len(), 1);
+    }
+
+    #[test]
+    fn add_to_encoded_appends_to_existing() {
+        let mut existing = BidAnnouncementRegistry::new();
+        existing.add(
+            crate::mocks::dht::make_test_public_key(1),
+            crate::mocks::dht::make_test_record_key(1),
+            1,
+        );
+        let (bytes, count) = BidAnnouncementRegistry::add_to_encoded(
+            Some(existing.to_bytes().unwrap()),
+            test_pubkey(),
+            test_record_key(),
+            2,
+        )
+        .unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(
+            BidAnnouncementRegistry::from_bytes(&bytes)
+                .unwrap()
+                .announcements
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn add_to_encoded_refuses_to_clobber_undecodable_registry() {
+        let garbage = vec![0xff, 0x00, 0x13, 0x37];
+        assert!(BidAnnouncementRegistry::add_to_encoded(
+            Some(garbage),
+            test_pubkey(),
+            test_record_key(),
+            1
+        )
+        .is_err());
     }
 
     #[test]
