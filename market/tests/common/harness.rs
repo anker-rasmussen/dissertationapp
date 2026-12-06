@@ -185,7 +185,8 @@ impl MultiPartyHarness {
             commitment,
             timestamp,
             bid_key: bid_key.clone(),
-            signing_pubkey: [0u8; 32],
+            signing_pubkey: market::veilid::identity::identity_signer(&bidder_node_id)
+                .expect("VLD0 test identity"),
         };
 
         // Serialize and store bid record

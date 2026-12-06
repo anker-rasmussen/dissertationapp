@@ -8,7 +8,7 @@
 //! `X` only if its envelope signer *is* `X`.  Nothing has to be looked up
 //! in, or trusted from, a registry or a DHT record written by someone else.
 
-use ed25519_dalek::{SigningKey, VerifyingKey};
+use ed25519_dalek::SigningKey;
 use veilid_core::{
     BarePublicKey, BareSecretKey, PublicKey, PublicKeyGroup, SecretKey, SecretKeyGroup,
     CRYPTO_KIND_VLD0,
@@ -35,14 +35,16 @@ pub fn node_identity_keys(signing_key: &SigningKey) -> (PublicKeyGroup, SecretKe
     (public_keys, secret_keys)
 }
 
-/// The Ed25519 verifying key an identity signs with, if it is a valid VLD0 key.
+/// The Ed25519 verifying key bytes an identity signs with (VLD0 only).
+///
+/// Key validity is not checked here: it is checked when an envelope's
+/// signature is verified, and a byte comparison against that signer suffices.
 pub fn identity_signer(identity: &PublicKey) -> Option<[u8; 32]> {
     if identity.kind() != CRYPTO_KIND_VLD0 {
         return None;
     }
     let bytes: [u8; 32] = identity.ref_value().as_ref().try_into().ok()?;
-    VerifyingKey::from_bytes(&bytes).ok()?;
-    Some(bytes)
+    (bytes != [0u8; 32]).then_some(bytes)
 }
 
 /// True iff `signer` (an envelope's verifying key) is `identity`'s own key.

@@ -243,9 +243,9 @@ impl AuctionCoordinator {
     /// Handle auction coordination messages.
     ///
     /// `signer` is the Ed25519 verifying key bytes from the [`SignedEnvelope`].
-    /// Identity binding to Veilid pubkey happens via `BidRecord.signing_pubkey`
-    /// or `SellerEntry.signing_pubkey` stored in the DHT; the signed envelope
-    /// itself proves the sender owns the signing key.
+    /// The signed envelope proves the sender owns `signer`; handlers bind it to
+    /// a claimed identity by requiring `signer` to *be* that identity's key
+    /// (see `veilid/identity.rs`).
     async fn handle_auction_message(
         &self,
         message: AuctionMessage,

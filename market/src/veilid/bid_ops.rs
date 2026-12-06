@@ -73,6 +73,11 @@ impl<D: DhtStore> BidOperations<D> {
                                 "Skipping BidRecord with zero commitment at {} for bidder {}",
                                 bid_record_key, bidder
                             );
+                        } else if bid.bidder != *bidder || !bid.is_signer_bound() {
+                            warn!(
+                                "Skipping BidRecord at {} not bound to bidder {}",
+                                bid_record_key, bidder
+                            );
                         } else {
                             index.add_bid(bid);
                         }
@@ -112,6 +117,7 @@ impl<D: DhtStore> BidOperations<D> {
 mod tests {
     use super::*;
     use crate::mocks::{make_test_public_key, make_test_record_key, MockDht};
+    use crate::veilid::identity::identity_signer;
 
     fn make_test_bid(listing_key: RecordKey, bidder_id: u8) -> BidRecord {
         BidRecord {
@@ -190,7 +196,7 @@ mod tests {
             commitment: [1; 32],
             timestamp: 1000,
             bid_key: make_test_record_key(10),
-            signing_pubkey: [1; 32],
+            signing_pubkey: identity_signer(&make_test_public_key(1)).unwrap(),
         };
         let bid1_record = ops.publish_bid(bid1.clone()).await.unwrap();
         let bid1_key = MockDht::record_key(&bid1_record);
@@ -201,7 +207,7 @@ mod tests {
             commitment: [2; 32],
             timestamp: 2000,
             bid_key: make_test_record_key(20),
-            signing_pubkey: [2; 32],
+            signing_pubkey: identity_signer(&make_test_public_key(2)).unwrap(),
         };
         let bid2_record = ops.publish_bid(bid2.clone()).await.unwrap();
         let bid2_key = MockDht::record_key(&bid2_record);
@@ -220,5 +226,39 @@ mod tests {
         assert_eq!(index.bids.len(), 2);
         assert!(index.bids.iter().any(|b| b.bidder == bid1.bidder));
         assert!(index.bids.iter().any(|b| b.bidder == bid2.bidder));
+    }
+
+    /// F1(b): a BidRecord naming a bidder but not carrying that bidder's
+    /// identity key is attacker-writable data and must not enter the index.
+    #[tokio::test]
+    async fn fetch_bid_index_skips_records_not_bound_to_bidder() {
+        let dht = MockDht::new();
+        let ops = BidOperations::new(dht.clone());
+        let listing_record = dht.create_record().await.unwrap();
+        let listing_key = MockDht::record_key(&listing_record);
+
+        let victim = make_test_public_key(1);
+        let forged = BidRecord {
+            listing_key: listing_key.clone(),
+            bidder: victim.clone(),
+            commitment: [6; 32],
+            timestamp: 1000,
+            bid_key: make_test_record_key(66),
+            signing_pubkey: [6; 32], // attacker's key
+        };
+        let forged_key = MockDht::record_key(&ops.publish_bid(forged).await.unwrap());
+
+        let mut registry = BidAnnouncementRegistry::new();
+        registry.add(victim, forged_key, 1000);
+        dht.set_subkey(
+            &listing_record,
+            subkeys::BID_ANNOUNCEMENTS,
+            registry.to_bytes().unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let index = ops.fetch_bid_index(&listing_key).await.unwrap();
+        assert!(index.bids.is_empty());
     }
 }

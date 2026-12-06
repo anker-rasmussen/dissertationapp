@@ -231,18 +231,22 @@ impl RegistryOperations {
     }
 
     /// Register a seller in the master registry via local-replica G-Set merge.
+    ///
+    /// Callers only pass proven registrations (our own, or a SellerRegistration
+    /// whose envelope signer is the seller's identity), so a conflicting entry
+    /// already in the replica (e.g. a squatter's, seeded from the DHT) is
+    /// replaced rather than kept by arrival order.
     pub async fn register_seller(
         &mut self,
         seller_pubkey: &str,
         catalog_key: &str,
         signing_pubkey: &str,
     ) -> MarketResult<()> {
-        if self
-            .local_registry
-            .sellers
-            .iter()
-            .any(|e| e.seller_pubkey == seller_pubkey)
-        {
+        if self.local_registry.sellers.iter().any(|e| {
+            e.seller_pubkey == seller_pubkey
+                && e.catalog_key == catalog_key
+                && e.signing_pubkey == signing_pubkey
+        }) {
             debug!("Seller already in local replica, skipping");
             return Ok(());
         }
@@ -330,6 +334,11 @@ impl RegistryOperations {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) const fn local_replica(&self) -> &MarketRegistry {
+        &self.local_registry
+    }
+
     /// Merge a remote registry snapshot into the local replica.
     /// Called on gossip receive (`SellerRegistration`, `RegistryAnnouncement`).
     pub fn merge_into_local(&mut self, remote: &MarketRegistry) {
@@ -386,7 +395,7 @@ impl RegistryOperations {
             return Ok(None);
         };
 
-        if entry.signing_pubkey.is_empty() {
+        if entry.signing_pubkey.is_empty() || !entry.is_self_bound() {
             return Ok(None);
         }
 
@@ -1235,5 +1244,74 @@ mod tests {
             registered_at: 200,
         });
         assert_eq!(reg.routes.len(), 200);
+    }
+
+    fn bound_and_squatter_entries() -> (SellerEntry, SellerEntry) {
+        use crate::veilid::identity::identity_public_key;
+        let victim_sk = ed25519_dalek::SigningKey::generate(&mut rand::thread_rng());
+        let attacker_sk = ed25519_dalek::SigningKey::generate(&mut rand::thread_rng());
+        let victim = identity_public_key(&victim_sk).to_string();
+        let genuine = SellerEntry {
+            seller_pubkey: victim.clone(),
+            catalog_key: "genuine-catalog".into(),
+            registered_at: 2000,
+            signing_pubkey: hex::encode(victim_sk.verifying_key().to_bytes()),
+        };
+        let squatter = SellerEntry {
+            seller_pubkey: victim,
+            catalog_key: "attacker-catalog".into(),
+            registered_at: 1000,
+            signing_pubkey: hex::encode(attacker_sk.verifying_key().to_bytes()),
+        };
+        assert!(genuine.is_self_bound() && !squatter.is_self_bound());
+        (genuine, squatter)
+    }
+
+    /// F1(a): a squatter's entry seen first must lose to the seller's own
+    /// (identity-bound) entry on merge, in either order.
+    #[test]
+    fn merge_bound_seller_entry_replaces_squatter() {
+        let (genuine, squatter) = bound_and_squatter_entries();
+        let with = |e: &SellerEntry| MarketRegistry {
+            sellers: vec![e.clone()],
+            ..Default::default()
+        };
+
+        let mut a = with(&squatter);
+        a.merge(&with(&genuine));
+        let mut b = with(&genuine);
+        b.merge(&with(&squatter));
+        for reg in [a, b] {
+            assert_eq!(reg.sellers.len(), 1);
+            assert_eq!(reg.sellers[0].catalog_key, "genuine-catalog");
+        }
+    }
+
+    /// F1(a): a proven registration must replace a squatted entry already in
+    /// the local replica instead of being skipped (first-registration-wins).
+    #[tokio::test]
+    async fn register_seller_replaces_squatted_entry() {
+        let (genuine, squatter) = bound_and_squatter_entries();
+        let veilid = crate::mocks::OfflineVeilid::start().await;
+        let mut ops = RegistryOperations::new(DHTOperations::new(veilid.api.clone()), "unit");
+        ops.merge_into_local(&MarketRegistry {
+            sellers: vec![squatter],
+            ..Default::default()
+        });
+
+        // The DHT flush fails offline (no master registry key); the local
+        // replica is what matters here.
+        let _ = ops
+            .register_seller(
+                &genuine.seller_pubkey,
+                &genuine.catalog_key,
+                &genuine.signing_pubkey,
+            )
+            .await;
+        let sellers = &ops.local_replica().sellers;
+        assert_eq!(sellers.len(), 1);
+        assert_eq!(sellers[0].catalog_key, "genuine-catalog");
+        drop(ops);
+        veilid.shutdown().await;
     }
 }

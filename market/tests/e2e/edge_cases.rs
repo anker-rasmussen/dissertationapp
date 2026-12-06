@@ -632,7 +632,9 @@ async fn test_e2e_edge_dht_bid_registry_cross_node_consistency() {
                 let bid_rec_dht = seller_dht.create_dht_record().await?;
                 let nonce: [u8; 32] = rand::random();
                 let commitment = make_real_commitment(200 + (i as u64) * 50, &nonce);
-                let fake_signing: [u8; 32] = rand::random();
+                // Readers drop records not bound to the bidder's identity.
+                let fake_signing =
+                    market::veilid::identity::identity_signer(bidder_pk).expect("VLD0 bidder key");
                 let bid = BidRecord {
                     listing_key: listing_record.key.clone(),
                     bidder: bidder_pk.clone(),

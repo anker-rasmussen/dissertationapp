@@ -4,8 +4,6 @@ use std::sync::Arc;
 use tracing::{debug, error, info, warn};
 use veilid_core::{PublicKey, RecordKey, RouteBlob};
 
-use ed25519_dalek::VerifyingKey;
-
 use super::{AuctionCoordinator, BufferedMpcSignal};
 use crate::config::{now_unix, subkeys};
 use crate::error::MarketResult;
@@ -400,9 +398,11 @@ impl AuctionCoordinator {
         catalog_key: RecordKey,
         signer: [u8; 32],
     ) -> MarketResult<()> {
-        // Validate that the signer bytes form a valid Ed25519 public key.
-        if VerifyingKey::from_bytes(&signer).is_err() {
-            warn!("Rejecting SellerRegistration: invalid signing key");
+        // Only the seller itself may register its pubkey: the envelope signer
+        // must be that identity's own key.  Otherwise the first node to claim
+        // a victim's pubkey would squat its registry slot and signing key.
+        if !super::super::identity::signer_is_identity(&seller_pubkey, &signer) {
+            warn!("Rejecting SellerRegistration for {seller_pubkey}: signer is not that identity");
             return Ok(());
         }
 
@@ -660,6 +660,45 @@ mod tests {
         // requester expecting 3 detects the divergence.
         let (count, _) = parsed.unwrap();
         assert_eq!(count, 4);
+        drop(coord);
+        veilid.shutdown().await;
+    }
+
+    /// F1(a): a SellerRegistration claiming someone else's pubkey must be
+    /// rejected, or the first claimant squats the victim's registry slot and
+    /// its signing key (enabling forged DecryptionHashTransfers).
+    #[tokio::test]
+    async fn seller_registration_signed_by_another_key_is_rejected() {
+        use crate::veilid::identity::identity_public_key;
+        let veilid = OfflineVeilid::start().await;
+        let coord = offline_coordinator(&veilid);
+        let victim_sk = ed25519_dalek::SigningKey::generate(&mut rand::thread_rng());
+        let attacker_sk = ed25519_dalek::SigningKey::generate(&mut rand::thread_rng());
+        let victim = identity_public_key(&victim_sk);
+
+        // No master registry key yet, so accepted registrations are buffered.
+        coord
+            .handle_seller_registration(
+                victim.clone(),
+                make_test_record_key(66),
+                attacker_sk.verifying_key().to_bytes(),
+            )
+            .await
+            .unwrap();
+        assert!(coord.pending_seller_registrations.lock().await.is_empty());
+
+        coord
+            .handle_seller_registration(
+                victim.clone(),
+                make_test_record_key(7),
+                victim_sk.verifying_key().to_bytes(),
+            )
+            .await
+            .unwrap();
+        let pending = coord.pending_seller_registrations.lock().await.clone();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].0, victim);
+        assert_eq!(pending[0].1, make_test_record_key(7));
         drop(coord);
         veilid.shutdown().await;
     }

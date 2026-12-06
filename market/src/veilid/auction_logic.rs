@@ -178,6 +178,14 @@ where
         let mut fetch_failures = 0usize;
         for (bidder, bid_record_key, _) in &bidder_list {
             match bid_ops.fetch_bid(bid_record_key).await {
+                Ok(Some(bid_record))
+                    if bid_record.bidder != *bidder || !bid_record.is_signer_bound() =>
+                {
+                    warn!(
+                        "Skipping bid record at {} not bound to bidder {}",
+                        bid_record_key, bidder
+                    );
+                }
                 Ok(Some(bid_record)) => {
                     debug!("Fetched bid record for bidder {}", bidder);
                     bid_index.add_bid(bid_record);

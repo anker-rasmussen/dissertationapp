@@ -29,6 +29,14 @@ impl BidRecord {
         self.signing_pubkey != [0u8; 32]
     }
 
+    /// True iff `signing_pubkey` is the bidder's own identity key.
+    ///
+    /// Anyone can publish a BidRecord naming any `bidder`; only records bound
+    /// this way may stand for that bidder (see `veilid/identity.rs`).
+    pub fn is_signer_bound(&self) -> bool {
+        crate::veilid::identity::signer_is_identity(&self.bidder, &self.signing_pubkey)
+    }
+
     pub fn to_cbor(&self) -> Result<Vec<u8>, MarketError> {
         let mut data = Vec::new();
         ciborium::ser::into_writer(self, &mut data).map_err(|e| {

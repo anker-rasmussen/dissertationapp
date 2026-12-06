@@ -33,6 +33,22 @@ pub struct SellerEntry {
     pub signing_pubkey: String,
 }
 
+impl SellerEntry {
+    /// True iff `signing_pubkey` is the seller's own identity key, i.e. the
+    /// entry is one the seller could have registered (see `veilid/identity.rs`).
+    pub fn is_self_bound(&self) -> bool {
+        let Ok(seller) = veilid_core::PublicKey::try_from(self.seller_pubkey.as_str()) else {
+            return false;
+        };
+        let Ok(signer) =
+            <[u8; 32]>::try_from(hex::decode(&self.signing_pubkey).unwrap_or_default())
+        else {
+            return false;
+        };
+        crate::veilid::identity::signer_is_identity(&seller, &signer)
+    }
+}
+
 /// The master registry stored in the bootstrap node's DHT record (subkey 0, CBOR).
 /// Contains the directory of all sellers and node broadcast routes.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -74,6 +90,8 @@ impl MarketRegistry {
     /// G-Set merge: union sellers and routes from `other` into `self`.
     ///
     /// Pure add-only, dedup by key field, commutative + associative + idempotent.
+    /// A seller entry bound to its seller's identity replaces an unbound one
+    /// for the same pubkey, so squatters lose to proof, not to arrival order.
     /// Does not use `version` since it is only bumped by individual `add_*` calls
     /// for DHT conflict detection.
     pub fn merge(&mut self, other: &Self) {
@@ -81,11 +99,15 @@ impl MarketRegistry {
             if self.sellers.len() >= 200 {
                 break;
             }
-            if !self
+            if let Some(existing) = self
                 .sellers
-                .iter()
-                .any(|s| s.seller_pubkey == seller.seller_pubkey)
+                .iter_mut()
+                .find(|s| s.seller_pubkey == seller.seller_pubkey)
             {
+                if !existing.is_self_bound() && seller.is_self_bound() {
+                    existing.clone_from(seller);
+                }
+            } else {
                 self.sellers.push(seller.clone());
             }
         }
