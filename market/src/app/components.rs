@@ -2,7 +2,7 @@
 
 use dioxus::prelude::*;
 use market::veilid::node::NodeState;
-use veilid_core::RecordKey;
+use veilid_core::{AttachmentState, RecordKey};
 
 use crate::app::state::{SharedAppState, SHARED_STATE};
 use market::actions::{
@@ -938,10 +938,11 @@ pub fn app() -> Element {
                 class: "lattice-header",
                 div {
                     class: {
-                        let color_class = match state.attachment_state.as_str() {
-                            s if s.contains("Good") || s.contains("Strong") || s.contains("Fully") || s.contains("Over") => "lattice-attached",
-                            s if s.contains("Attaching") || s.contains("Weak") => "lattice-attaching",
-                            s if s.contains("Detaching") => "lattice-detaching",
+                        // AttachmentState is Ord (least to most attached) since Veilid 0.5.8
+                        let color_class = match state.attachment_state {
+                            s if s >= AttachmentState::AttachedGood => "lattice-attached",
+                            s if s >= AttachmentState::Attaching => "lattice-attaching",
+                            AttachmentState::Detaching => "lattice-detaching",
                             _ => "lattice-idle",
                         };
                         format!("lattice-scene {color_class}")

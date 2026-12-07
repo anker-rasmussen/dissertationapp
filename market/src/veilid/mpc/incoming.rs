@@ -93,6 +93,7 @@ impl MpcTunnelProxy {
                 pending.remove(&session_key);
                 drop(pending);
                 self.inner.recv_state.lock().await.remove(&session_key);
+                self.inner.delivery_locks.lock().await.remove(&session_key);
                 self.inner
                     .send_seqs
                     .lock()
@@ -238,6 +239,10 @@ impl MpcTunnelProxy {
             );
             let (mut rd, wr) = stream.into_split();
 
+            // Held until the buffered payloads are on the writer channel, so no
+            // concurrent Data message for this stream can interleave.
+            let delivery_guard = self.lock_session_delivery(session_key).await;
+
             // Atomic check-and-insert: another concurrent Open may have won the
             // race while we were connecting.  Drop the duplicate connection.
             //
@@ -278,6 +283,7 @@ impl MpcTunnelProxy {
                         .await;
                 }
             }
+            drop(delivery_guard);
 
             // Spawn response read loop (local MP-SPDZ → Veilid → source party)
             let proxy = self.clone();
@@ -375,6 +381,13 @@ impl MpcTunnelProxy {
     ) -> MarketResult<()> {
         let data_start = std::time::Instant::now();
         let session_key: SessionKey = (source_party_id, stream_id);
+
+        // Held until this message's in-order payloads are enqueued (see
+        // `lock_session_delivery`): per-stream reorder -> enqueue stays atomic
+        // w.r.t. concurrent Data handlers and the Open handler's pending flush.
+        // Taken before `buffer_if_no_session`, matching the Open handler's
+        // delivery-lock -> sessions-lock order.
+        let _delivery_guard = self.lock_session_delivery(session_key).await;
 
         // Session not yet open: buffered with seq for reorder on flush.
         let Some(payload) = self.buffer_if_no_session(session_key, seq, payload).await? else {

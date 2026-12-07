@@ -8,6 +8,7 @@ use crate::config::{self, now_unix};
 use crate::error::MarketResult;
 
 use super::super::bid_announcement::AuctionMessage;
+use crate::veilid::listing_ops::ListingOperations;
 
 impl AuctionCoordinator {
     /// Broadcast our bid announcement to all known peers via AppMessage
@@ -29,20 +30,63 @@ impl AuctionCoordinator {
         );
 
         let data = announcement.to_signed_bytes(&self.signing_key)?;
-        let sent = self.broadcast_message(&data).await?;
+        let delivered = self.broadcast_message_delivered(&data).await?;
 
-        if sent == 0 {
-            warn!("No peers found to send bid announcement, queuing for retry");
+        // Only the listing's seller writes the authoritative DHT bid registry, so
+        // an announcement that reached other bidders but not the seller is lost:
+        // the seller would run the auction without us while the other bidders
+        // expect us as a party, stalling the route exchange.
+        if self
+            .bid_announcement_reached_seller(listing_key, &delivered)
+            .await
+        {
+            debug!("Broadcast completed: sent to {} peers", delivered.len());
+        } else {
+            warn!(
+                "Bid announcement reached {} peer(s) but not the seller, queuing for retry",
+                delivered.len()
+            );
             self.pending_bid_announcements.lock().await.push((
                 listing_key.clone(),
                 bid_record_key.clone(),
                 0,
             ));
-        } else {
-            debug!("Broadcast completed: sent to {} peers", sent);
         }
 
         Ok(())
+    }
+
+    /// Did a bid announcement for `listing_key` reach its seller?
+    ///
+    /// True when we are the seller (our own bid goes straight into the registry).
+    /// If the seller cannot be resolved, falls back to "reached anyone".
+    async fn bid_announcement_reached_seller(
+        &self,
+        listing_key: &RecordKey,
+        delivered: &[String],
+    ) -> bool {
+        let seller = {
+            let owned = self.owned_listings.lock().await;
+            owned.contains_key(listing_key)
+        }
+        .then(|| self.my_node_id.clone());
+        let seller = match seller {
+            Some(s) => Some(s),
+            None => ListingOperations::new(self.dht.clone())
+                .get_listing(listing_key)
+                .await
+                .ok()
+                .flatten()
+                .map(|l| l.seller),
+        };
+        match seller {
+            Some(seller) if seller == self.my_node_id => true,
+            Some(seller) => {
+                let seller = seller.to_string();
+                delivered.contains(&seller)
+            }
+            None => !delivered.is_empty(),
+        }
     }
 
     /// Retry bid announcements that failed to broadcast (e.g. routes weren't ready).
@@ -66,17 +110,22 @@ impl AuctionCoordinator {
             );
 
             match announcement.to_signed_bytes(&self.signing_key) {
-                Ok(data) => match self.broadcast_message(&data).await {
-                    Ok(sent) if sent > 0 => {
+                Ok(data) => match self.broadcast_message_delivered(&data).await {
+                    Ok(delivered)
+                        if self
+                            .bid_announcement_reached_seller(&listing_key, &delivered)
+                            .await =>
+                    {
                         info!(
-                            "Retry succeeded: bid announcement for {} sent to {} peers",
-                            listing_key, sent
+                            "Retry succeeded: bid announcement for {} sent to {} peers including the seller",
+                            listing_key,
+                            delivered.len()
                         );
                     }
                     Ok(_) => {
                         if retries < config::MAX_BID_ANNOUNCE_RETRIES {
                             warn!(
-                                "Retry failed: still no peers, re-queuing bid announcement (attempt {})",
+                                "Retry failed: seller still unreachable, re-queuing bid announcement (attempt {})",
                                 retries + 1
                             );
                             self.pending_bid_announcements.lock().await.push((
@@ -121,6 +170,11 @@ impl AuctionCoordinator {
     /// master registry.  Uses `app_call` for confirmed delivery because `app_message`
     /// is fire-and-forget and silently drops data on stale routes.
     async fn broadcast_message(&self, data: &[u8]) -> MarketResult<usize> {
+        Ok(self.broadcast_message_delivered(data).await?.len())
+    }
+
+    /// Like [`Self::broadcast_message`], returning the node ids it reached.
+    async fn broadcast_message_delivered(&self, data: &[u8]) -> MarketResult<Vec<String>> {
         let route_blobs = {
             let mut ops = self.registry_ops.lock().await;
             ops.fetch_route_blobs(&self.my_node_id.to_string()).await?
@@ -128,12 +182,12 @@ impl AuctionCoordinator {
 
         if route_blobs.is_empty() {
             warn!("No peer route blobs in registry, nothing to broadcast");
-            return Ok(0);
+            return Ok(Vec::new());
         }
 
         let routing_context = self.api.routing_context()?;
 
-        let mut sent_count = 0;
+        let mut delivered = Vec::new();
         for (node_id, blob) in &route_blobs {
             match self.api.import_remote_private_route(blob.clone()) {
                 Ok(route_id) => {
@@ -142,7 +196,7 @@ impl AuctionCoordinator {
                         .await
                     {
                         Ok(_) => {
-                            sent_count += 1;
+                            delivered.push(node_id.clone());
                         }
                         Err(e) => {
                             debug!("Failed to send to node {} via route: {}", node_id, e);
@@ -156,11 +210,11 @@ impl AuctionCoordinator {
             }
         }
 
-        if sent_count == 0 {
+        if delivered.is_empty() {
             warn!("Broadcast failed for all {} route blobs", route_blobs.len());
         }
 
-        Ok(sent_count)
+        Ok(delivered)
     }
 
     /// Broadcast a `SellerRegistration` to all peers.

@@ -173,6 +173,34 @@ fn ensure_bidding_open(listing: &PublicListing, now: u64) -> MarketResult<()> {
     Ok(())
 }
 
+/// How long `submit_bid` waits for a freshly created listing to become readable.
+const LISTING_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Fetch a listing for bidding, retrying while it is not yet visible.
+///
+/// A listing announced moments ago may not be readable from this node yet
+/// (`KeyNotFound` from the open's network inspect, or no value), so treat
+/// both as "not yet" until `LISTING_FETCH_TIMEOUT`.
+async fn fetch_listing_for_bid(
+    dht: &DHTOperations,
+    key: &RecordKey,
+) -> MarketResult<PublicListing> {
+    let listing_ops = ListingOperations::new(dht.clone());
+    let start = std::time::Instant::now();
+    loop {
+        let err = match listing_ops.get_listing(key).await {
+            Ok(Some(listing)) => return Ok(listing),
+            Ok(None) => MarketError::NotFound(format!("Listing {key} has no value yet")),
+            Err(e) => e,
+        };
+        if start.elapsed() >= LISTING_FETCH_TIMEOUT {
+            return Err(err);
+        }
+        debug!("Listing {key} not readable yet, retrying: {err}");
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
 /// Submit a bid on a listing.
 pub async fn submit_bid(
     state: &SharedAppState,
@@ -204,12 +232,12 @@ pub async fn submit_bid(
         return Err(BidStorage::already_bid_error(&listing_record_key));
     }
 
+    // Resolve the listing before creating anything: a bid on a listing we
+    // cannot read would never be watched for its deadline, and failing after
+    // the bid record is published leaves an orphan that a retry duplicates.
+    let listing = fetch_listing_for_bid(dht, &listing_record_key).await?;
+
     // Refuse bids once the auction deadline has passed.
-    let listing_ops = ListingOperations::new(dht.clone());
-    let listing = listing_ops
-        .get_listing(&listing_record_key)
-        .await?
-        .ok_or_else(|| MarketError::NotFound(format!("Listing {listing_key} not found")))?;
     ensure_bidding_open(&listing, SystemTimeProvider.now_unix())?;
 
     // Create the bid with commitment

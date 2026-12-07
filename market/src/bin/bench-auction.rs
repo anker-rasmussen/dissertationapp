@@ -1610,6 +1610,12 @@ async fn main() -> anyhow::Result<()> {
         eprintln!("[bench] Stopping playground...");
         let _ = child.kill();
         let _ = child.wait();
+        // SIGKILL gives the playground no chance to stop its veilid-server
+        // children; reap them the same way playground_restart does, so a
+        // finished run leaves no devnet behind.
+        let _ = Command::new("pkill")
+            .args(["-9", "-x", "veilid-server"])
+            .status();
     }
 
     eprintln!(

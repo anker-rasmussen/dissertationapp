@@ -5,12 +5,15 @@ use veilid_core::{
     KeyPair, RecordKey, CRYPTO_KIND_VLD0,
 };
 
-use super::dht::{DHTOperations, OwnedDHTRecord};
+use super::dht::{lease_record, DHTOperations, OwnedDHTRecord};
 use super::registry_types::{
     CatalogEntry, MarketRegistry, RegistryEntry, RouteEntry, SellerCatalog, SellerEntry,
 };
 use crate::config::now_unix;
 use crate::error::{MarketError, MarketResult};
+
+/// Bound on compare-and-merge retries when flushing the shared master registry.
+const REGISTRY_FLUSH_MAX_ATTEMPTS: u32 = 5;
 
 /// Derive a deterministic VLD0 keypair from the network key.
 ///
@@ -118,8 +121,9 @@ impl RegistryOperations {
 
         // Step 3: re-open with the deterministic key (no encryption key).
         let key = self.compute_master_registry_key();
+        let _lease = lease_record(&key).await;
         let _ = routing_context
-            .open_dht_record(key.clone(), Some(self.shared_keypair.clone()))
+            .open_dht_record(key.clone(), Some(self.shared_keypair.clone()), None)
             .await
             .map_err(|e| {
                 MarketError::Dht(format!(
@@ -165,8 +169,13 @@ impl RegistryOperations {
         let expected_key = self.compute_master_registry_key();
         let routing_context = self.dht.routing_context()?;
 
+        let lease = lease_record(&expected_key).await;
         match routing_context
-            .open_dht_record(expected_key.clone(), Some(self.shared_keypair.clone()))
+            .open_dht_record(
+                expected_key.clone(),
+                Some(self.shared_keypair.clone()),
+                None,
+            )
             .await
         {
             Ok(_) => {
@@ -199,6 +208,8 @@ impl RegistryOperations {
                 debug!("Master registry not in local store, will create: {}", e);
             }
         }
+        // create_master_registry takes the same lease
+        drop(lease);
 
         self.create_master_registry().await
     }
@@ -275,8 +286,13 @@ impl RegistryOperations {
             .clone();
 
         let routing_context = self.dht.routing_context()?;
+        let _lease = lease_record(&registry_key).await;
         let _ = routing_context
-            .open_dht_record(registry_key.clone(), Some(self.shared_keypair.clone()))
+            .open_dht_record(
+                registry_key.clone(),
+                Some(self.shared_keypair.clone()),
+                None,
+            )
             .await
             .map_err(|e| MarketError::Dht(format!("Failed to open registry record: {e}")))?;
 
@@ -307,21 +323,38 @@ impl RegistryOperations {
             }
         }
 
-        let data = match merged
-            .to_cbor()
-            .map_err(|e| MarketError::Serialization(format!("Failed to serialize registry: {e}")))
-        {
-            Ok(d) => d,
-            Err(e) => {
-                routing_context.close_dht_record(registry_key).await.ok();
-                return Err(e);
+        // Compare-and-merge loop. Every node writes this subkey with the shared
+        // keypair, so concurrent flushes race at the same sequence number and the
+        // DHT keeps only one of them. set_dht_value reports that by returning the
+        // value the network kept; if it is not ours, merge it (G-Set, so nothing
+        // is lost) and write again. Ignoring it silently dropped other nodes'
+        // route/seller entries until their next periodic flush (~60s), leaving
+        // peers unable to reach a seller for whole auctions.
+        let write_result = async {
+            for attempt in 1..=REGISTRY_FLUSH_MAX_ATTEMPTS {
+                let data = merged.to_cbor().map_err(|e| {
+                    MarketError::Serialization(format!("Failed to serialize registry: {e}"))
+                })?;
+                let kept = routing_context
+                    .set_dht_value(registry_key.clone(), 0, data.clone(), None)
+                    .await
+                    .map_err(|e| MarketError::Dht(format!("Failed to write merged registry: {e}")))?;
+                match kept {
+                    None => return Ok(()),
+                    Some(v) if v.data() == data.as_slice() => return Ok(()),
+                    Some(v) => {
+                        debug!(attempt, "Registry write lost a race, merging and retrying");
+                        if let Ok(remote) = MarketRegistry::from_cbor(v.data()) {
+                            merged.merge(&remote);
+                        }
+                    }
+                }
             }
-        };
-
-        let write_result = routing_context
-            .set_dht_value(registry_key.clone(), 0, data, None)
-            .await
-            .map_err(|e| MarketError::Dht(format!("Failed to write merged registry: {e}")));
+            Err(MarketError::Dht(format!(
+                "Registry write kept losing to concurrent writers after {REGISTRY_FLUSH_MAX_ATTEMPTS} attempts"
+            )))
+        }
+        .await;
 
         routing_context.close_dht_record(registry_key).await.ok();
         write_result?;
@@ -477,8 +510,9 @@ impl RegistryOperations {
             .ok_or_else(|| MarketError::InvalidState("Seller catalog not created yet".into()))?;
 
         let routing_context = self.dht.routing_context()?;
+        let _lease = lease_record(&record.key).await;
         let _ = routing_context
-            .open_dht_record(record.key.clone(), Some(record.owner.clone()))
+            .open_dht_record(record.key.clone(), Some(record.owner.clone()), None)
             .await
             .map_err(|e| MarketError::Dht(format!("Failed to open catalog record: {e}")))?;
 
@@ -533,8 +567,9 @@ impl RegistryOperations {
             if let Some(key) = &self.master_registry_key {
                 let key = key.clone();
                 let routing_context = self.dht.routing_context()?;
+                let lease = lease_record(&key).await;
                 let _ = routing_context
-                    .open_dht_record(key.clone(), Some(self.shared_keypair.clone()))
+                    .open_dht_record(key.clone(), Some(self.shared_keypair.clone()), None)
                     .await
                     .map_err(|e| {
                         MarketError::Dht(format!("Failed to open registry record: {e}"))
@@ -546,6 +581,7 @@ impl RegistryOperations {
                     .map_err(|e| MarketError::Dht(format!("Failed to get registry value: {e}")));
 
                 routing_context.close_dht_record(key).await.ok();
+                drop(lease);
 
                 let data = get_result?.map(|v| v.data().to_vec());
 
@@ -580,8 +616,13 @@ impl RegistryOperations {
         catalog_key: &RecordKey,
     ) -> MarketResult<SellerCatalog> {
         let routing_context = self.dht.routing_context()?;
+        let lease = lease_record(catalog_key).await;
         let _ = routing_context
-            .open_dht_record(catalog_key.clone(), None)
+            .open_dht_record(
+                catalog_key.clone(),
+                None,
+                crate::veilid::dht::read_only_open_options(),
+            )
             .await
             .map_err(|e| MarketError::Dht(format!("Failed to open catalog record: {e}")))?;
 
@@ -594,6 +635,7 @@ impl RegistryOperations {
             .close_dht_record(catalog_key.clone())
             .await
             .ok();
+        drop(lease);
 
         let data = get_result?.map(|v| v.data().to_vec());
 

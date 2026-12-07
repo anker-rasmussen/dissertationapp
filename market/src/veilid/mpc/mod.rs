@@ -179,6 +179,8 @@ pub(super) struct MpcTunnelProxyInner {
     pub(super) send_seqs: Mutex<HashMap<(usize, u64), u64>>,
     /// Per-session receive reorder state.
     recv_state: Mutex<HashMap<SessionKey, ReorderBuffer>>,
+    /// Per-session delivery locks; see [`MpcTunnelProxy::lock_session_delivery`].
+    pub(super) delivery_locks: Mutex<HashMap<SessionKey, Arc<Mutex<()>>>>,
     /// Monotonically increasing stream ID counter for outgoing connections.
     pub(super) next_stream_id: AtomicU64,
     /// Cancellation token for graceful shutdown of TCP listener tasks.
@@ -268,6 +270,7 @@ impl MpcTunnelProxy {
                 pending_data: Mutex::new(HashMap::new()),
                 send_seqs: Mutex::new(HashMap::new()),
                 recv_state: Mutex::new(HashMap::new()),
+                delivery_locks: Mutex::new(HashMap::new()),
                 next_stream_id: AtomicU64::new(0),
                 cancel_token: CancellationToken::new(),
                 local_connect_mutex: Mutex::new(()),
@@ -549,6 +552,9 @@ impl MpcTunnelProxy {
         } else {
             all_cleared = false;
         }
+        if let Ok(mut delivery_locks) = self.inner.delivery_locks.try_lock() {
+            delivery_locks.clear();
+        }
         if let Ok(mut send_seqs) = self.inner.send_seqs.try_lock() {
             send_seqs.clear();
         } else {
@@ -684,6 +690,35 @@ impl MpcTunnelProxy {
     /// per-session writer task, so this never blocks on a slow/stalled
     /// local TCP write — only the sending session's channel can apply
     /// backpressure, not the global `sessions` lock.
+    /// Serialize everything between "is this session open / which payloads are
+    /// now in order" and "they are on the session's writer channel".
+    ///
+    /// AppCalls are processed concurrently (the update dispatcher spawns each
+    /// one), so without this two Data messages for one stream could pass
+    /// through the reorder buffer in order (seq n, then n+1) yet reach the
+    /// writer channel in the opposite order, because the reorder lock is
+    /// released before the enqueue awaits. The MP-SPDZ byte stream is then
+    /// silently permuted: MASCOT with 5+ parties aborted in triple-generation
+    /// MAC checks ("SECURITY BUG: insufficient checking", SIGABRT on every
+    /// party). It also closes the window where a Data message saw no session,
+    /// the Open handler then inserted the session and flushed the (still
+    /// empty) pending buffer, and the Data message buffered into a pending
+    /// list that nothing would ever flush.
+    pub(super) async fn lock_session_delivery(
+        &self,
+        session_key: SessionKey,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = Arc::clone(
+            self.inner
+                .delivery_locks
+                .lock()
+                .await
+                .entry(session_key)
+                .or_default(),
+        );
+        lock.lock_owned().await
+    }
+
     pub(super) async fn enqueue_ordered_payloads(
         &self,
         session_key: SessionKey,

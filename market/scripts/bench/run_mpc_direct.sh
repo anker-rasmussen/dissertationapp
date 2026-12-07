@@ -40,6 +40,12 @@ MP_SPDZ_DIR="${MP_SPDZ_DIR:-../../MP-SPDZ}"
 BENCH_OUT="${BENCH_OUT:-bench-results/direct_mpc.csv}"
 NETEM_DELAY_MS="${NETEM_DELAY_MS:-0}"
 
+# MP-SPDZ binaries link against libraries in <MP-SPDZ>/local/lib (the pinned
+# boost); RUNPATH does not cover their transitive deps, so without this every
+# party exits 127 (libboost_atomic not found) and set -e aborts the stage.
+# Mirrors what mpc_execution.rs does when spawning parties.
+export LD_LIBRARY_PATH="${MP_SPDZ_DIR}/local/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+
 # Machine + git commit metadata recorded in every CSV row (CSV v2 schema).
 # hostname(1) is absent on minimal systems; fall back to /etc/hostname, uname.
 BENCH_MACHINE="$( (hostname -s || cat /etc/hostname || uname -n) 2>/dev/null | head -1)"
@@ -163,10 +169,21 @@ max_parties=3
 for n in $BENCH_PARTIES; do
     if (( n > max_parties )); then max_parties=$n; fi
 done
-if [[ ! -f "${MP_SPDZ_DIR}/Player-Data/P0.pem" ]] || \
-   ! openssl x509 -checkend 86400 -noout -in "${MP_SPDZ_DIR}/Player-Data/P0.pem" &>/dev/null; then
+# Every party's cert must be valid, not just P0's: setup-ssl.sh issues 30-day
+# certs, and a run touching only N parties refreshes only P0..P(N-1).
+certs_ok=true
+for ((i = 0; i < max_parties; i++)); do
+    if ! openssl x509 -checkend 86400 -noout -in "${MP_SPDZ_DIR}/Player-Data/P${i}.pem" &>/dev/null; then
+        certs_ok=false
+        break
+    fi
+done
+if [[ "$certs_ok" != true ]]; then
     log_progress "Generating fresh SSL certificates for ${max_parties} parties..."
-    ( cd "$MP_SPDZ_DIR" && bash Scripts/setup-ssl.sh "$max_parties" && cd Player-Data && c_rehash . )
+    # setup-ssl.sh ends with c_rehash, which OpenSSL 3+/4 hosts no longer ship;
+    # its failure is harmless as long as the hash links are rebuilt below.
+    ( cd "$MP_SPDZ_DIR" && { bash Scripts/setup-ssl.sh "$max_parties" || true; } \
+        && cd Player-Data && { openssl rehash . 2>/dev/null || c_rehash .; } )
 else
     log_progress "SSL certificates are valid."
 fi

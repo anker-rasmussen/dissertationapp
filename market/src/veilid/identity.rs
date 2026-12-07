@@ -125,14 +125,19 @@ mod tests {
         let api = api_startup(Arc::new(|_| {}), config).await.unwrap();
         // Unattached nodes report no network state, so read back the identity
         // the routing table persisted at startup.
-        let table = api
-            .table_store()
-            .unwrap()
-            .open("__veilid_config", 1)
+        // Since 0.5.8 the table store is reached via open_table_db and values
+        // are written as "CBOR"-prefixed CBOR (a 32-byte key never compresses,
+        // so no "LZ4C" wrapper).
+        let table = api.open_table_db("__veilid_config", 1).await.unwrap();
+        let raw = table
+            .load(0, (&b"public_key_VLD0"[..]).into())
             .await
             .unwrap();
-        let stored: Option<PublicKey> = table.load_json(0, b"public_key_VLD0").await.unwrap();
         drop(table);
+        let stored: Option<PublicKey> = raw.map(|raw| {
+            let cbor = raw.strip_prefix(b"CBOR").expect("CBOR table value");
+            ciborium::from_reader(cbor).unwrap()
+        });
         api.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
 
