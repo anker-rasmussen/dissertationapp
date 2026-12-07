@@ -132,6 +132,9 @@ pub struct AuctionCoordinator {
     pub(super) shutdown: CancellationToken,
     /// Handle for the background monitoring task.
     pub(super) monitor_handle: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// The running registry republish schedule, if any (a new route publish
+    /// aborts and replaces it so schedules never stack).
+    pub(super) registry_settle: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl AuctionCoordinator {
@@ -203,6 +206,7 @@ impl AuctionCoordinator {
             key_recoveries: parking_lot::Mutex::default(),
             shutdown,
             monitor_handle: std::sync::Mutex::new(None),
+            registry_settle: std::sync::Mutex::new(None),
         }
     }
 

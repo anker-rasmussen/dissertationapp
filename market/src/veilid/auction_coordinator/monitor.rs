@@ -24,10 +24,32 @@ const UNWATCHED_POLL: Duration = Duration::from_secs(1);
 /// With enough bids to run an auction, how long a quiet spell (no new
 /// announcement) must last before the bid set counts as stable.
 const STABLE_QUIET: Duration = Duration::from_secs(1);
-/// Least delay before the one-off registry republish after publishing our
+/// Least delay before the first registry republish after publishing our
 /// route, and the random spread on top of it.
 const REGISTRY_SETTLE_MIN_DELAY: Duration = Duration::from_secs(1);
 const REGISTRY_SETTLE_JITTER_MS: u64 = 5_000;
+/// Nominal delays of the later republishes (each roughly double the last).
+/// Together with the first delay the schedule ends about 3 minutes after
+/// the route publish.
+const REGISTRY_SETTLE_BACKOFF_SECS: [u64; 4] = [10, 20, 40, 80];
+/// Random spread applied to each backoff delay, in percent either way.
+const REGISTRY_SETTLE_BACKOFF_JITTER_PCT: u64 = 25;
+
+/// Delays between the registry republishes that follow a route publish.
+///
+/// The first is 1-6 s, then roughly 10, 20, 40 and 80 s (each +/-25%), so
+/// the schedule is bounded (under 3.2 minutes) and back-off is monotonic.
+fn republish_delays(rng: &mut impl rand::Rng) -> Vec<Duration> {
+    let first = REGISTRY_SETTLE_MIN_DELAY
+        + Duration::from_millis(rng.gen_range(0..REGISTRY_SETTLE_JITTER_MS));
+    let spread = REGISTRY_SETTLE_BACKOFF_JITTER_PCT;
+    std::iter::once(first)
+        .chain(REGISTRY_SETTLE_BACKOFF_SECS.iter().map(|&secs| {
+            let pct = rng.gen_range(100 - spread..=100 + spread);
+            Duration::from_millis(secs * 10 * pct)
+        }))
+        .collect()
+}
 
 impl AuctionCoordinator {
     /// Handle `VeilidUpdate::RouteChange`: drop a dead broadcast route (the
@@ -151,7 +173,16 @@ impl AuctionCoordinator {
         Ok(Some(route_id))
     }
 
-    /// Republish the master registry once, after a random delay.
+    /// Republish the master registry on a bounded, backing-off schedule
+    /// (see [`republish_delays`]), replacing any schedule already running.
+    ///
+    /// Right after attach some nodes have a partial routing table, so their
+    /// DHT get/set fan-outs stop at a different cluster of storage nodes
+    /// than well-connected nodes use. The registry value then splits in two
+    /// and each side reads a consistent-looking value lacking the other
+    /// side's routes, indefinitely. As in Kademlia, periodic republishing
+    /// heals this once the routing table has filled in; the growing
+    /// intervals keep the cost bounded.
     ///
     /// On a fresh network every node registers its route at nearly the same
     /// moment. Concurrent writes of the shared subkey at one sequence number
@@ -163,17 +194,26 @@ impl AuctionCoordinator {
     fn spawn_registry_settle(&self) {
         let ops = Arc::clone(&self.registry_ops);
         let token = self.shutdown.clone();
-        let jitter = Duration::from_millis(rand::random::<u64>() % REGISTRY_SETTLE_JITTER_MS);
-        tokio::spawn(async move {
-            tokio::select! {
-                () = token.cancelled() => {}
-                () = tokio::time::sleep(REGISTRY_SETTLE_MIN_DELAY + jitter) => {
-                    if let Err(e) = ops.lock().await.republish().await {
-                        debug!("Registry settle republish failed: {e}");
-                    }
+        let delays = republish_delays(&mut rand::thread_rng());
+        let handle = tokio::spawn(async move {
+            for delay in delays {
+                tokio::select! {
+                    () = token.cancelled() => return,
+                    () = tokio::time::sleep(delay) => {}
+                }
+                if let Err(e) = ops.lock().await.republish().await {
+                    debug!("Registry settle republish failed: {e}");
                 }
             }
         });
+        let previous = self
+            .registry_settle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(handle);
+        if let Some(previous) = previous {
+            previous.abort();
+        }
     }
 
     /// Allocate and publish a broadcast route if none is allocated.
@@ -536,6 +576,30 @@ impl AuctionCoordinator {
                 return blobs;
             }
             waker.wait(poll.min(remaining)).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn republish_delays_are_bounded_and_back_off() {
+        for _ in 0..200 {
+            let d = republish_delays(&mut rand::thread_rng());
+            assert_eq!(d.len(), 1 + REGISTRY_SETTLE_BACKOFF_SECS.len());
+            assert!(d[0] >= REGISTRY_SETTLE_MIN_DELAY);
+            assert!(
+                d[0] < REGISTRY_SETTLE_MIN_DELAY + Duration::from_millis(REGISTRY_SETTLE_JITTER_MS)
+            );
+            // Jitter ranges of consecutive backoff steps do not overlap.
+            assert!(d.windows(2).all(|w| w[0] < w[1]));
+            for (delay, secs) in d[1..].iter().zip(REGISTRY_SETTLE_BACKOFF_SECS) {
+                assert!(*delay >= Duration::from_millis(secs * 750));
+                assert!(*delay <= Duration::from_millis(secs * 1250));
+            }
+            assert!(d.iter().sum::<Duration>() < Duration::from_secs(200));
         }
     }
 }
