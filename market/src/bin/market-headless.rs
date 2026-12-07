@@ -48,14 +48,20 @@ enum TestCommand {
     GetDecryptionKey {
         listing_key: String,
     },
-    /// Wait until this node's broadcast route is created and, with
-    /// `min_peers`, until it reads at least that many peers' routes from the
-    /// master registry (proof that its DHT view has converged; a node that
-    /// attached with an empty routing table cannot see the market yet).
+    /// Wait until this node's broadcast route is created and, optionally,
+    /// until it reads `min_peers` peers' routes from the master registry and
+    /// estimates the network at `min_network_size` nodes or more.
+    ///
+    /// A node that attached with a near-empty routing table (estimated
+    /// network size 0-2) places and looks up DHT records on the wrong nodes:
+    /// its peers' reads of its records, and its reads of theirs, answer
+    /// `KeyNotFound` for tens of seconds.
     WaitForRoutes {
         timeout_secs: u64,
         #[serde(default)]
         min_peers: usize,
+        #[serde(default)]
+        min_network_size: u64,
     },
     GetNodeId,
     Shutdown,
@@ -69,6 +75,80 @@ enum TestResponse {
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────
+
+/// What `WaitForRoutes` waits for, and what a node has reached so far.
+#[derive(Debug, Default, Clone, Copy)]
+struct Readiness {
+    /// Own broadcast route created.
+    route: bool,
+    /// Peer routes readable from the master registry.
+    peers: usize,
+    /// Veilid's estimate of the reachable network size.
+    network_size: u64,
+    /// Live peers in the routing table (reported, not waited for).
+    live_peers: u64,
+}
+
+impl Readiness {
+    const fn satisfies(&self, target: &Self) -> bool {
+        (self.route || !target.route)
+            && self.peers >= target.peers
+            && self.network_size >= target.network_size
+    }
+}
+
+impl std::fmt::Display for Readiness {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "route={} peers={} network_size={} live_peers={}",
+            self.route, self.peers, self.network_size, self.live_peers
+        )
+    }
+}
+
+/// Current readiness; the registry is only read once the route exists and
+/// peers are wanted (it is a network read).
+async fn readiness(coordinator: &AuctionCoordinator, target: &Readiness) -> Readiness {
+    let route = coordinator.has_broadcast_route().await;
+    let peers = if route && target.peers > 0 {
+        coordinator.visible_peer_count().await
+    } else {
+        0
+    };
+    let (network_size, live_peers) = coordinator.api().get_state().await.map_or((0, 0), |state| {
+        (
+            state.attachment.estimated_network_size.as_u64(),
+            state.attachment.live_peer_count.as_u64(),
+        )
+    });
+    Readiness {
+        route,
+        peers,
+        network_size,
+        live_peers,
+    }
+}
+
+/// Poll [`readiness`] every second until it satisfies `target`.
+/// Returns what was reached and when, or the last reading on timeout.
+async fn wait_until_ready(
+    coordinator: &AuctionCoordinator,
+    target: &Readiness,
+    timeout: std::time::Duration,
+) -> Result<(Readiness, std::time::Duration), Readiness> {
+    let start = std::time::Instant::now();
+    loop {
+        let now = readiness(coordinator, target).await;
+        if now.satisfies(target) {
+            return Ok((now, start.elapsed()));
+        }
+        if start.elapsed() >= timeout {
+            return Err(now);
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+}
 
 fn parse_offset() -> u16 {
     let args: Vec<String> = std::env::args().collect();
@@ -407,41 +487,32 @@ async fn main() {
             TestCommand::WaitForRoutes {
                 timeout_secs,
                 min_peers,
+                min_network_size,
             } => {
-                let start = std::time::Instant::now();
+                let target = Readiness {
+                    route: true,
+                    peers: min_peers,
+                    network_size: min_network_size,
+                    live_peers: 0,
+                };
                 let timeout = std::time::Duration::from_secs(timeout_secs);
-                let mut peers = 0;
-                loop {
-                    let has_route = coordinator.has_broadcast_route().await;
-                    if has_route && min_peers > 0 {
-                        peers = coordinator.visible_peer_count().await;
-                    }
-                    if has_route && peers >= min_peers {
-                        info!(
-                            "Broadcast route ready, {peers} peer route(s) visible ({}s)",
-                            start.elapsed().as_secs()
-                        );
+                match wait_until_ready(&coordinator, &target, timeout).await {
+                    Ok((reached, elapsed)) => {
+                        info!("Ready for trials after {}s: {reached}", elapsed.as_secs());
                         emit_json(&TestResponse::Ok {
                             data: Some(serde_json::json!({
-                                "elapsed_secs": start.elapsed().as_secs(),
-                                "peers": peers,
+                                "elapsed_secs": elapsed.as_secs(),
+                                "peers": reached.peers,
+                                "network_size": reached.network_size,
                             })),
                         });
-                        break;
                     }
-                    if start.elapsed() >= timeout {
-                        let message = if has_route {
-                            format!(
-                                "Timeout after {timeout_secs}s: {peers}/{min_peers} peer routes visible"
-                            )
-                        } else {
-                            format!("Timeout waiting for broadcast route after {timeout_secs}s")
-                        };
+                    Err(last) => {
+                        let message =
+                            format!("Not ready after {timeout_secs}s: {last} (want {target})");
                         warn!("Route wait failed: {message}");
                         emit_json(&TestResponse::Err { message });
-                        break;
                     }
-                    tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
                 }
             }
 

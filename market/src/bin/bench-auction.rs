@@ -362,12 +362,18 @@ impl HeadlessParticipant {
         Ok(resp)
     }
 
-    async fn wait_for_routes(&mut self, timeout_secs: u64, min_peers: usize) -> anyhow::Result<()> {
+    async fn wait_for_routes(
+        &mut self,
+        timeout_secs: u64,
+        min_peers: usize,
+        min_network_size: u32,
+    ) -> anyhow::Result<()> {
         let resp = self
             .send(&serde_json::json!({
                 "cmd": "WaitForRoutes",
                 "timeout_secs": timeout_secs,
                 "min_peers": min_peers,
+                "min_network_size": min_network_size,
             }))
             .await?;
         if resp.get("status").and_then(|s| s.as_str()) == Some("Err") {
@@ -1786,18 +1792,23 @@ async fn run_auction_iteration(
             break 'trial;
         }
 
-        // Wait until every participant has a broadcast route and reads every
-        // other participant's route from the master registry. A node that
-        // attached with an empty routing table (est. network size 0) cannot
-        // read or publish DHT records yet; starting the trial then made its
-        // PlaceBid fail with KeyNotFound, or its bid miss the seller's party
-        // set. Waiting turns that into a settle delay (or a wait_routes
-        // failure) instead of a misattributed place_bid/key_delivery failure.
+        // Wait until every participant has a broadcast route, reads every
+        // other participant's route from the master registry and knows at
+        // least half the devnet. A node that attached with a near-empty
+        // routing table (est. network size 0-2) stores and looks up DHT
+        // records on the wrong nodes: starting the trial then made PlaceBid
+        // fail with KeyNotFound, or a bid miss the seller's party set.
+        // Waiting turns that into a settle delay (or a wait_routes failure)
+        // instead of a misattributed place_bid/key_delivery failure.
         eprintln!("[bench] Waiting for routes...");
         let min_peers = participants.len() - 1;
+        let min_network_size = devnet_nodes / 2;
         let mut wait_routes_failed = false;
         for p in &mut participants {
-            if let Err(e) = p.wait_for_routes(WAIT_ROUTES_TIMEOUT_SECS, min_peers).await {
+            if let Err(e) = p
+                .wait_for_routes(WAIT_ROUTES_TIMEOUT_SECS, min_peers, min_network_size)
+                .await
+            {
                 eprintln!("[bench] WaitForRoutes failed: {e}");
                 wait_routes_failed = true;
                 break;
