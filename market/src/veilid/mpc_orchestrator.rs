@@ -11,7 +11,7 @@ use std::fmt;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
-use veilid_core::{PublicKey, RecordKey, RouteId, SafetySelection, Sequencing, Target, VeilidAPI};
+use veilid_core::{PublicKey, RecordKey, RouteId, Target, VeilidAPI};
 
 use super::bid_announcement::BidAnnouncementRegistry;
 use super::bid_ops::BidOperations;
@@ -24,6 +24,7 @@ use super::mpc_execution::{
 };
 use super::mpc_routes::MpcRouteManager;
 pub(crate) use super::mpc_verification::VerificationState;
+use super::routing::{Backoff, RoutingContexts};
 use crate::config;
 use crate::config::subkeys;
 use crate::error::{MarketError, MarketResult};
@@ -102,6 +103,9 @@ pub(crate) fn generate_hosts_content(num_parties: usize) -> String {
 /// coordination (bid announcements, listing management, DHT updates).
 pub struct MpcOrchestrator {
     pub(crate) api: VeilidAPI,
+    /// Routing contexts built once per node and shared with route managers,
+    /// tunnel proxies and the auction coordinator.
+    pub(crate) routing: RoutingContexts,
     pub(crate) dht: DHTOperations,
     pub(crate) my_node_id: PublicKey,
     pub(crate) bid_storage: BidStorage,
@@ -161,6 +165,7 @@ impl MpcOrchestrator {
         signing_key: SigningKey,
     ) -> Self {
         Self {
+            routing: RoutingContexts::new(api.clone()),
             api,
             dht,
             my_node_id,
@@ -367,6 +372,7 @@ impl MpcOrchestrator {
         if !managers.contains_key(&key) {
             let route_manager = Arc::new(Mutex::new(MpcRouteManager::new(
                 self.api.clone(),
+                self.routing.clone(),
                 0, // Party ID unknown until auction ends; used only in log messages
             )));
             managers.insert(key.clone(), route_manager);
@@ -561,6 +567,7 @@ impl MpcOrchestrator {
                 info!("Creating new route manager for listing {} (should have been created earlier)", listing_key);
                 Arc::new(Mutex::new(MpcRouteManager::new(
                     self.api.clone(),
+                    self.routing.clone(),
                     my_party_id,
                 )))
             }).clone()
@@ -736,6 +743,7 @@ impl MpcOrchestrator {
         // Start MPC tunnel proxy with the routes
         let tunnel_proxy = MpcTunnelProxy::new(super::mpc::MpcTunnelConfig {
             api: self.api.clone(),
+            routing: self.routing.clone(),
             party_id,
             session_id: session_id.clone(),
             party_routes: routes,
@@ -1366,22 +1374,6 @@ impl MpcOrchestrator {
         Ok(())
     }
 
-    /// Create a routing context suitable for sending to private routes.
-    ///
-    /// Uses `Safe` with 1 hop and `LowLatency` stability for better
-    /// relay selection in small devnets.
-    pub fn safe_routing_context(&self) -> MarketResult<veilid_core::RoutingContext> {
-        Ok(self
-            .api
-            .routing_context()?
-            .with_safety(SafetySelection::Safe(veilid_core::SafetySpec {
-                preferred_route: None,
-                hop_count: 1,
-                stability: veilid_core::Stability::LowLatency,
-                sequencing: Sequencing::PreferOrdered,
-            }))?)
-    }
-
     /// Cleanup route manager for a listing
     pub async fn cleanup_route_manager(&self, listing_key: &RecordKey) {
         let key = listing_key.clone();
@@ -1411,9 +1403,10 @@ impl MpcOrchestrator {
         label: &str,
     ) -> MarketResult<()> {
         let start = std::time::Instant::now();
+        let mut backoff = Backoff::for_sends();
 
         loop {
-            let target_route = {
+            let (route_manager, target_route) = {
                 let route_manager = {
                     let managers = self.route_managers.lock().await;
                     managers.get(listing_key).cloned()
@@ -1441,7 +1434,7 @@ impl MpcOrchestrator {
                 };
                 let route = received_routes.lock().await.get(target_pubkey).cloned();
                 if let Some(route) = route {
-                    route
+                    (route_manager, route)
                 } else {
                     if start.elapsed() >= timeout {
                         return Err(MarketError::NotFound(format!(
@@ -1460,7 +1453,7 @@ impl MpcOrchestrator {
                 }
             };
 
-            let routing_context = self.safe_routing_context()?;
+            let routing_context = self.routing.control()?;
 
             match routing_context
                 .app_call(Target::RouteId(target_route), message_bytes.clone())
@@ -1471,18 +1464,49 @@ impl MpcOrchestrator {
                     return Ok(());
                 }
                 Err(e) => {
-                    if start.elapsed() >= timeout {
-                        return Err(MarketError::Network(format!(
-                            "{label}: failed within {timeout:?}: {e}"
-                        )));
+                    let e = MarketError::from(e);
+                    let route_invalid = e.is_route_invalid();
+                    if !route_invalid && !e.is_transient() {
+                        warn!("{label}: send failed with non-retryable error: {e}");
+                        return Err(e);
                     }
-                    warn!("{}: send failed, retrying: {}", label, e);
-                    tokio::time::sleep(tokio::time::Duration::from_secs(
-                        crate::config::WINNER_REVEAL_RETRY_SECS,
-                    ))
-                    .await;
+                    if start.elapsed() >= timeout {
+                        warn!("{label}: send failed within {timeout:?}: {e}");
+                        return Err(e);
+                    }
+                    if route_invalid {
+                        warn!("{label}: route invalid ({e}), re-importing and retrying");
+                        Self::reimport_target_route(&self.api, &route_manager, target_pubkey).await;
+                    } else {
+                        warn!("{label}: transient send failure ({e}), retrying");
+                    }
+                    let remaining = timeout.saturating_sub(start.elapsed());
+                    tokio::time::sleep(backoff.next_delay().min(remaining)).await;
                 }
             }
+        }
+    }
+
+    /// Re-import `target_pubkey`'s stored route blob and replace the cached
+    /// route id, recovering from a dead or expired remote route.
+    async fn reimport_target_route(
+        api: &VeilidAPI,
+        route_manager: &Arc<Mutex<MpcRouteManager>>,
+        target_pubkey: &PublicKey,
+    ) {
+        let (routes, blobs) = {
+            let mgr = route_manager.lock().await;
+            (mgr.received_routes.clone(), mgr.received_blobs.clone())
+        };
+        let Some(blob) = blobs.lock().await.get(target_pubkey).cloned() else {
+            warn!("No stored route blob for {target_pubkey}, cannot re-import");
+            return;
+        };
+        match super::peer_routes::import_peer_route(api, blob) {
+            Ok(route) => {
+                routes.lock().await.insert(target_pubkey.clone(), route);
+            }
+            Err(e) => warn!("Failed to re-import route for {target_pubkey}: {e}"),
         }
     }
 

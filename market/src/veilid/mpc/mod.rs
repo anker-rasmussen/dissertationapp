@@ -23,6 +23,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, trace, warn, Instrument};
 use veilid_core::{PublicKey, RouteId, Target, VeilidAPI};
 
+use super::routing::{Backoff, RoutingContexts};
+
 use reorder::{InboundChunk, Reorder, ReorderBuffer};
 use stats::{micros, TunnelStats, SLOW_THRESHOLD, TARGET};
 
@@ -151,6 +153,8 @@ pub(super) const SESSION_WRITER_CHANNEL_CAP: usize = 256;
 
 pub(super) struct MpcTunnelProxyInner {
     pub(super) api: VeilidAPI,
+    /// Shared routing contexts; the data path uses [`RoutingContexts::mpc`].
+    pub(super) routing: RoutingContexts,
     pub(super) party_id: usize,
     /// Session identifier (listing key string) for MPC envelope tagging.
     pub(super) session_id: String,
@@ -226,6 +230,8 @@ pub(super) struct ChunkMeta {
 /// Configuration for constructing an [`MpcTunnelProxy`].
 pub struct MpcTunnelConfig {
     pub api: VeilidAPI,
+    /// Routing contexts shared with the orchestrator and route managers.
+    pub routing: RoutingContexts,
     pub party_id: usize,
     /// Session identifier (listing key string) that tags every outgoing
     /// [`MpcEnvelope`] so the receiver can route to the correct tunnel.
@@ -274,6 +280,7 @@ impl MpcTunnelProxy {
         Self {
             inner: Arc::new(MpcTunnelProxyInner {
                 api: config.api,
+                routing: config.routing,
                 party_id: config.party_id,
                 session_id: config.session_id,
                 party_routes: Mutex::new(config.party_routes),
@@ -879,18 +886,17 @@ impl MpcTunnelProxy {
     ) -> Result<(), MarketError> {
         let send_start = Instant::now();
         let peer_stats = chunk.and_then(|_| self.inner.stats.peer(target_pid));
-        let mut backoff_ms = 50u64;
+        let mut backoff = Backoff::for_sends();
         let mut data = Some(data);
         for attempt in 0u32..MAX_SEND_RETRIES {
-            let ctx = match self.inner.api.routing_context() {
+            let ctx = match self.inner.routing.mpc() {
                 Ok(c) => c,
                 Err(e) => {
                     warn!("{label} attempt {attempt}: no routing context: {e}");
                     if let Some(s) = peer_stats {
                         s.record_retry();
                     }
-                    tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
-                    backoff_ms = (backoff_ms * 2).min(1000);
+                    tokio::time::sleep(backoff.next_delay()).await;
                     continue;
                 }
             };
@@ -899,8 +905,7 @@ impl MpcTunnelProxy {
                 if let Some(s) = peer_stats {
                     s.record_retry();
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
-                backoff_ms = (backoff_ms * 2).min(1000);
+                tokio::time::sleep(backoff.next_delay()).await;
                 continue;
             };
 
@@ -979,6 +984,7 @@ impl MpcTunnelProxy {
                 return Ok(());
             };
 
+            let delay = backoff.next_delay();
             if let Some(s) = peer_stats {
                 s.record_retry();
             }
@@ -989,7 +995,7 @@ impl MpcTunnelProxy {
                     error_kind = kind,
                     error = error.as_ref().map(tracing::field::display),
                     rtt_us = micros(rtt),
-                    backoff_ms,
+                    backoff_ms = micros(delay) / 1000,
                     "app_call failed"
                 );
             }
@@ -999,12 +1005,22 @@ impl MpcTunnelProxy {
                     debug!("{label} attempt {attempt}: NACK from Party {target_pid} - retrying");
                 }
                 Some(e) => {
-                    debug!("{label} attempt {attempt}: app_call failed: {e} - reimporting route");
-                    self.reimport_party_route(target_pid).await;
+                    let e = MarketError::from(e);
+                    if e.is_route_invalid() {
+                        debug!("{label} attempt {attempt}: {e} - reimporting route");
+                        self.reimport_party_route(target_pid).await;
+                    } else if e.is_transient() {
+                        debug!("{label} attempt {attempt}: transient failure: {e} - retrying");
+                    } else {
+                        if let Some(s) = peer_stats {
+                            s.record_failed_chunk();
+                        }
+                        error!("{label}: non-retryable failure: {e}");
+                        return Err(e);
+                    }
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
-            backoff_ms = (backoff_ms * 2).min(1000);
+            tokio::time::sleep(delay).await;
         }
         if let Some(s) = peer_stats {
             s.record_failed_chunk();
@@ -1106,11 +1122,13 @@ impl MpcTunnelProxy {
                 self.inner.cancel_token.cancel();
                 Vec::new()
             }
-            // Duplicate (seq < next_seq): discard
+            // Duplicate (seq < next_seq): a retry whose original attempt was
+            // delivered after all. Expected and harmless (the caller still
+            // ACKs it), so it is not worth a warning.
             Reorder::Duplicate => {
-                warn!(
-                    "Reorder: discarding duplicate seq {} for ({}, {})",
-                    seq, peer, stream
+                debug!(
+                    target: TARGET,
+                    peer, stream, seq, "discarding duplicate chunk"
                 );
                 Vec::new()
             }
@@ -1133,6 +1151,7 @@ mod tests {
         let peer = SigningKey::from_bytes(&[2u8; 32]);
         MpcTunnelProxy::new(MpcTunnelConfig {
             api: api.clone(),
+            routing: RoutingContexts::new(api.clone()),
             party_id: 0,
             session_id: "unit-test-session".into(),
             party_routes: HashMap::new(),

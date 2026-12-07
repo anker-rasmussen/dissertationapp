@@ -23,6 +23,7 @@ pub mod node;
 pub mod peer_routes;
 pub mod registry;
 pub mod registry_types;
+pub mod routing;
 
 pub use auction_coordinator::AuctionCoordinator;
 pub use auction_logic::AuctionLogic;

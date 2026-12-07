@@ -186,7 +186,7 @@ impl AuctionCoordinator {
             return Ok(Vec::new());
         }
 
-        let routing_context = self.api.routing_context()?;
+        let routing_context = self.mpc.routing.control()?;
 
         // Imported handles are shared with the MPC tunnel and route managers
         // (a peer's MPC route is usually its broadcast route), so they are
