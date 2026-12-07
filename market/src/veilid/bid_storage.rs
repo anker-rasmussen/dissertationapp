@@ -1,14 +1,33 @@
+//! Local store for this node's bid secrets.
+//!
+//! The bid value, reveal nonce and bid-record owner keypair never leave this
+//! node until the MPC reveal, so losing them on restart would leave a bidder
+//! unable to reveal or to write its bid record's subkey 1. Entries are cached
+//! in memory and, once [`BidStorage::attach_table_store`] has run, written
+//! through to the Veilid `TableStore` (table [`BID_TABLE_NAME`]) as CBOR. The
+//! `TableStore` encrypts tables at rest with the node's device encryption key.
+
 use std::collections::HashMap;
 use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
-use veilid_core::{KeyPair, RecordKey};
+use tracing::{debug, warn};
+use veilid_core::bytes::Bytes;
+use veilid_core::{KeyPair, RecordKey, VeilidAPI};
 
 use crate::error::{MarketError, MarketResult};
+
+/// `TableStore` table holding bid secrets across restarts.
+pub const BID_TABLE_NAME: &str = "market_bids";
+const BID_TABLE_COLUMNS: u32 = 1;
+/// Column of [`BID_TABLE_NAME`]: listing key (string form) -> CBOR `BidEntry`.
+const BID_COLUMN: u32 = 0;
 
 /// Per-listing bid data: optional (value, nonce), optional DHT record key,
 /// and optional owner keypair for writing to the bid DHT record later.
 /// The value/nonce are `None` until the actual bid is placed via `store_bid()`.
-#[derive(Clone)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct BidEntry {
     value: Option<(u64, [u8; 32])>,
     bid_key: Option<RecordKey>,
@@ -17,34 +36,158 @@ struct BidEntry {
     owner_keypair: Option<KeyPair>,
 }
 
-type BidMap = Arc<RwLock<HashMap<RecordKey, BidEntry>>>;
+impl BidEntry {
+    fn to_cbor(&self) -> MarketResult<Bytes> {
+        let mut buf = Vec::new();
+        ciborium::into_writer(self, &mut buf)
+            .map_err(|e| MarketError::Serialization(format!("encode bid entry: {e}")))?;
+        Ok(Bytes::from(buf))
+    }
 
-/// Stores bid values locally so we can reveal them during MPC
-/// This is kept in memory; in production it should be encrypted on disk
-#[derive(Clone)]
+    fn from_cbor(bytes: &[u8]) -> MarketResult<Self> {
+        ciborium::from_reader(bytes)
+            .map_err(|e| MarketError::Serialization(format!("decode bid entry: {e}")))
+    }
+}
+
+fn table_key(listing_key: &RecordKey) -> Bytes {
+    Bytes::from(listing_key.to_string().into_bytes())
+}
+
+#[derive(Default)]
+struct Inner {
+    bids: HashMap<RecordKey, BidEntry>,
+    /// Set once persistence is attached. The table is reopened per write
+    /// (a cheap lookup of the shared handle) rather than held, so no
+    /// `TableDB` handle outlives the node's `TableStore` at shutdown.
+    api: Option<VeilidAPI>,
+}
+
+impl Inner {
+    /// Write one entry through to the `TableStore` (if attached).
+    async fn persist(&self, listing_key: &RecordKey, entry: &BidEntry) -> MarketResult<()> {
+        let Some(api) = &self.api else {
+            return Ok(());
+        };
+        let db = api.open_table_db(BID_TABLE_NAME, BID_TABLE_COLUMNS).await?;
+        db.store(BID_COLUMN, table_key(listing_key), entry.to_cbor()?)
+            .await?;
+        Ok(())
+    }
+
+    /// Apply `f` to the listing's entry, persisting before updating the cache
+    /// so the cache never holds a secret that did not reach disk. Runs under
+    /// the caller's write lock, so check-and-set in `f` is atomic.
+    async fn update(
+        &mut self,
+        listing_key: &RecordKey,
+        f: impl FnOnce(&mut BidEntry) -> MarketResult<()>,
+    ) -> MarketResult<()> {
+        let mut entry = self.bids.get(listing_key).cloned().unwrap_or_default();
+        f(&mut entry)?;
+        self.persist(listing_key, &entry).await?;
+        self.bids.insert(listing_key.clone(), entry);
+        Ok(())
+    }
+}
+
+/// Stores bid values locally so we can reveal them during MPC.
+///
+/// Memory-only until [`Self::attach_table_store`] is called; from then on
+/// every write goes through to the Veilid `TableStore` first.
+#[derive(Clone, Default)]
 pub struct BidStorage {
-    bids: BidMap,
+    inner: Arc<RwLock<Inner>>,
 }
 
 impl BidStorage {
+    /// A memory-only store; call [`Self::attach_table_store`] to persist it.
     pub fn new() -> Self {
-        Self {
-            bids: Arc::new(RwLock::new(HashMap::new())),
+        Self::default()
+    }
+
+    /// Persist bids in `api`'s `TableStore` and load the ones saved by a
+    /// previous run. Returns how many entries were loaded from disk.
+    ///
+    /// Entries already in memory win over stored ones and are written out
+    /// (in one `TableDB` transaction). Undecodable stored entries are skipped
+    /// with a warning rather than failing startup. Attaching again is a no-op.
+    pub async fn attach_table_store(&self, api: &VeilidAPI) -> MarketResult<usize> {
+        let mut inner = self.inner.write().await;
+        if inner.api.is_some() {
+            debug!("Bid storage already attached to the table store");
+            return Ok(0);
         }
+        let db = api.open_table_db(BID_TABLE_NAME, BID_TABLE_COLUMNS).await?;
+
+        let mut loaded = 0;
+        for key in db.get_keys(BID_COLUMN).await? {
+            let listing_key = match std::str::from_utf8(&key)
+                .map_err(|e| e.to_string())
+                .and_then(|s| RecordKey::try_from(s).map_err(|e| e.to_string()))
+            {
+                Ok(k) => k,
+                Err(e) => {
+                    warn!("Skipping stored bid with invalid listing key: {e}");
+                    continue;
+                }
+            };
+            let Some(bytes) = db.load(BID_COLUMN, key).await? else {
+                continue;
+            };
+            match BidEntry::from_cbor(&bytes) {
+                Ok(entry) => {
+                    if let std::collections::hash_map::Entry::Vacant(slot) =
+                        inner.bids.entry(listing_key)
+                    {
+                        slot.insert(entry);
+                        loaded += 1;
+                    }
+                }
+                Err(e) => warn!("Skipping stored bid for listing {listing_key}: {e}"),
+            }
+        }
+
+        // Write out anything recorded before persistence was attached.
+        let tx = db.transact();
+        for (listing_key, entry) in &inner.bids {
+            let staged = match entry.to_cbor() {
+                Ok(bytes) => tx.store(BID_COLUMN, table_key(listing_key), bytes).await,
+                Err(e) => {
+                    tx.rollback();
+                    return Err(e);
+                }
+            };
+            if let Err(e) = staged {
+                tx.rollback();
+                return Err(e.into());
+            }
+        }
+        tx.commit().await?;
+
+        inner.api = Some(api.clone());
+        drop(inner);
+        debug!("Loaded {loaded} bid(s) from table store '{BID_TABLE_NAME}'");
+        Ok(loaded)
+    }
+
+    /// Write-through helper for the infallible setters: a persistence
+    /// failure keeps the in-memory value (the session can still reveal) and
+    /// is logged, since the bid would not survive a restart.
+    async fn update_or_warn(&self, listing_key: &RecordKey, f: impl FnOnce(&mut BidEntry)) {
+        let mut inner = self.inner.write().await;
+        let mut entry = inner.bids.get(listing_key).cloned().unwrap_or_default();
+        f(&mut entry);
+        if let Err(e) = inner.persist(listing_key, &entry).await {
+            warn!("Bid for listing {listing_key} kept in memory only, not persisted: {e}");
+        }
+        inner.bids.insert(listing_key.clone(), entry);
     }
 
     /// Store a bid value for later reveal
     pub async fn store_bid(&self, listing_key: &RecordKey, value: u64, nonce: [u8; 32]) {
-        self.bids
-            .write()
-            .await
-            .entry(listing_key.clone())
-            .or_insert_with(|| BidEntry {
-                value: None,
-                bid_key: None,
-                owner_keypair: None,
-            })
-            .value = Some((value, nonce));
+        self.update_or_warn(listing_key, |e| e.value = Some((value, nonce)))
+            .await;
     }
 
     /// Error returned when a second bid is attempted on the same listing.
@@ -60,6 +203,10 @@ impl BidStorage {
     /// for this listing: overwriting the local value/nonce would no longer
     /// match the first `BidRecord` commitment that peers and the seller's
     /// registry keep (both dedup by bidder), breaking verification.
+    ///
+    /// The check, the `TableStore` write and the cache update happen under
+    /// one write lock; if the write fails nothing is recorded and the error
+    /// is returned.
     pub async fn commit_bid(
         &self,
         listing_key: &RecordKey,
@@ -67,46 +214,37 @@ impl BidStorage {
         nonce: [u8; 32],
         bid_key: &RecordKey,
     ) -> MarketResult<()> {
-        let mut bids = self.bids.write().await;
-        let entry = bids.entry(listing_key.clone()).or_insert_with(|| BidEntry {
-            value: None,
-            bid_key: None,
-            owner_keypair: None,
-        });
-        if entry.bid_key.is_some() {
-            return Err(Self::already_bid_error(listing_key));
-        }
-        entry.value = Some((value, nonce));
-        entry.bid_key = Some(bid_key.clone());
-        drop(bids);
-        Ok(())
+        self.inner
+            .write()
+            .await
+            .update(listing_key, |entry| {
+                if entry.bid_key.is_some() {
+                    return Err(Self::already_bid_error(listing_key));
+                }
+                entry.value = Some((value, nonce));
+                entry.bid_key = Some(bid_key.clone());
+                Ok(())
+            })
+            .await
     }
 
     /// Store the bid record key for later coordination
     pub async fn store_bid_key(&self, listing_key: &RecordKey, bid_key: &RecordKey) {
-        self.bids
-            .write()
-            .await
-            .entry(listing_key.clone())
-            .or_insert_with(|| BidEntry {
-                value: None,
-                bid_key: None,
-                owner_keypair: None,
-            })
-            .bid_key = Some(bid_key.clone());
+        self.update_or_warn(listing_key, |e| e.bid_key = Some(bid_key.clone()))
+            .await;
     }
 
     /// Retrieve a bid value for MPC execution.
     /// Returns `None` if only the bid key has been stored (no actual value yet).
     pub async fn get_bid(&self, listing_key: &RecordKey) -> Option<(u64, [u8; 32])> {
-        let bids = self.bids.read().await;
-        bids.get(listing_key).and_then(|e| e.value)
+        let inner = self.inner.read().await;
+        inner.bids.get(listing_key).and_then(|e| e.value)
     }
 
     /// Retrieve the bid record key
     pub async fn get_bid_key(&self, listing_key: &RecordKey) -> Option<RecordKey> {
-        let bids = self.bids.read().await;
-        bids.get(listing_key).and_then(|e| e.bid_key.clone())
+        let inner = self.inner.read().await;
+        inner.bids.get(listing_key).and_then(|e| e.bid_key.clone())
     }
 
     /// Store the owner keypair for a bid DHT record.
@@ -114,35 +252,27 @@ impl BidStorage {
     /// Retained so we can write MPC route blobs to the bid record's subkey 1
     /// during DHT-backed MPC route exchange.
     pub async fn store_bid_owner(&self, listing_key: &RecordKey, keypair: KeyPair) {
-        self.bids
-            .write()
-            .await
-            .entry(listing_key.clone())
-            .or_insert_with(|| BidEntry {
-                value: None,
-                bid_key: None,
-                owner_keypair: None,
-            })
-            .owner_keypair = Some(keypair);
+        self.update_or_warn(listing_key, |e| e.owner_keypair = Some(keypair))
+            .await;
     }
 
     /// Retrieve the stored owner keypair for a bid DHT record.
     pub async fn get_bid_owner(&self, listing_key: &RecordKey) -> Option<KeyPair> {
-        let bids = self.bids.read().await;
-        bids.get(listing_key).and_then(|e| e.owner_keypair.clone())
+        let inner = self.inner.read().await;
+        inner
+            .bids
+            .get(listing_key)
+            .and_then(|e| e.owner_keypair.clone())
     }
 
     /// Check if we have a bid value for this listing.
     /// Returns `false` if only the bid key has been stored.
     pub async fn has_bid(&self, listing_key: &RecordKey) -> bool {
-        let bids = self.bids.read().await;
-        bids.get(listing_key).is_some_and(|e| e.value.is_some())
-    }
-}
-
-impl Default for BidStorage {
-    fn default() -> Self {
-        Self::new()
+        let inner = self.inner.read().await;
+        inner
+            .bids
+            .get(listing_key)
+            .is_some_and(|e| e.value.is_some())
     }
 }
 
@@ -150,7 +280,25 @@ impl Default for BidStorage {
 mod tests {
     use super::*;
 
-    use crate::mocks::make_test_record_key;
+    use crate::mocks::{make_test_record_key, OfflineVeilid};
+    use veilid_core::{BareKeyPair, BarePublicKey, BareSecretKey, CRYPTO_KIND_VLD0};
+
+    fn make_test_keypair(id: u8) -> KeyPair {
+        KeyPair::new(
+            CRYPTO_KIND_VLD0,
+            BareKeyPair::new(
+                BarePublicKey::new(&[id; 32]),
+                BareSecretKey::new(&[id.wrapping_add(1); 32]),
+            ),
+        )
+    }
+
+    /// A fresh store attached to `api`, as after a node restart.
+    async fn reopened(api: &VeilidAPI) -> (BidStorage, usize) {
+        let storage = BidStorage::new();
+        let loaded = storage.attach_table_store(api).await.unwrap();
+        (storage, loaded)
+    }
 
     #[tokio::test]
     async fn test_store_and_get_bid() {
@@ -309,5 +457,184 @@ mod tests {
 
         let result = storage.get_bid_key(&listing_key).await;
         assert_eq!(result, None);
+    }
+
+    #[test]
+    fn test_bid_entry_cbor_round_trip() {
+        let entry = BidEntry {
+            value: Some((42, [7u8; 32])),
+            bid_key: Some(make_test_record_key(1)),
+            owner_keypair: Some(make_test_keypair(3)),
+        };
+        let bytes = entry.to_cbor().unwrap();
+        assert_eq!(BidEntry::from_cbor(&bytes).unwrap(), entry);
+        assert!(BidEntry::from_cbor(b"not cbor").is_err());
+    }
+
+    #[tokio::test]
+    async fn test_persisted_bid_survives_restart() {
+        let veilid = OfflineVeilid::start().await;
+        let listing_key = make_test_record_key(30);
+        let bid_key = make_test_record_key(31);
+        let owner = make_test_keypair(9);
+
+        let (storage, loaded) = reopened(&veilid.api).await;
+        assert_eq!(loaded, 0);
+        storage
+            .commit_bid(&listing_key, 750, [5u8; 32], &bid_key)
+            .await
+            .unwrap();
+        storage.store_bid_owner(&listing_key, owner.clone()).await;
+        drop(storage);
+
+        let (restored, loaded) = reopened(&veilid.api).await;
+        assert_eq!(loaded, 1);
+        assert_eq!(restored.get_bid(&listing_key).await, Some((750, [5u8; 32])));
+        assert_eq!(restored.get_bid_key(&listing_key).await, Some(bid_key));
+        assert_eq!(restored.get_bid_owner(&listing_key).await, Some(owner));
+        assert!(restored.has_bid(&listing_key).await);
+
+        veilid.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_commit_bid_refusal_survives_restart() {
+        let veilid = OfflineVeilid::start().await;
+        let listing_key = make_test_record_key(40);
+        let first_key = make_test_record_key(41);
+
+        let (storage, _) = reopened(&veilid.api).await;
+        storage
+            .commit_bid(&listing_key, 100, [1u8; 32], &first_key)
+            .await
+            .unwrap();
+        drop(storage);
+
+        let (restored, _) = reopened(&veilid.api).await;
+        let second = restored
+            .commit_bid(&listing_key, 200, [2u8; 32], &make_test_record_key(42))
+            .await;
+        assert!(matches!(second, Err(MarketError::Validation(_))));
+        drop(restored);
+
+        // The refused bid was not written to disk either.
+        let (again, _) = reopened(&veilid.api).await;
+        assert_eq!(again.get_bid(&listing_key).await, Some((100, [1u8; 32])));
+        assert_eq!(again.get_bid_key(&listing_key).await, Some(first_key));
+
+        veilid.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_concurrent_commit_bid_persists_exactly_one() {
+        let veilid = OfflineVeilid::start().await;
+        let listing_key = make_test_record_key(50);
+        let (storage, _) = reopened(&veilid.api).await;
+
+        let attempts = (0u8..8).map(|i| {
+            let storage = storage.clone();
+            let listing_key = listing_key.clone();
+            tokio::spawn(async move {
+                storage
+                    .commit_bid(
+                        &listing_key,
+                        u64::from(i),
+                        [i; 32],
+                        &make_test_record_key(60 + u64::from(i)),
+                    )
+                    .await
+                    .map(|()| i)
+            })
+        });
+        let mut winners = Vec::new();
+        for attempt in attempts.collect::<Vec<_>>() {
+            if let Ok(i) = attempt.await.unwrap() {
+                winners.push(i);
+            }
+        }
+        assert_eq!(winners.len(), 1);
+        let winner = winners[0];
+        drop(storage);
+
+        let (restored, _) = reopened(&veilid.api).await;
+        assert_eq!(
+            restored.get_bid(&listing_key).await,
+            Some((u64::from(winner), [winner; 32]))
+        );
+
+        veilid.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_attach_writes_out_memory_entries() {
+        let veilid = OfflineVeilid::start().await;
+        let listing_key = make_test_record_key(70);
+
+        let storage = BidStorage::new();
+        storage.store_bid(&listing_key, 321, [3u8; 32]).await;
+        assert_eq!(storage.attach_table_store(&veilid.api).await.unwrap(), 0);
+        // Attaching again is a no-op.
+        assert_eq!(storage.attach_table_store(&veilid.api).await.unwrap(), 0);
+        drop(storage);
+
+        let (restored, loaded) = reopened(&veilid.api).await;
+        assert_eq!(loaded, 1);
+        assert_eq!(restored.get_bid(&listing_key).await, Some((321, [3u8; 32])));
+
+        veilid.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_attach_skips_corrupt_entries() {
+        let veilid = OfflineVeilid::start().await;
+        let good_key = make_test_record_key(80);
+        {
+            let db = veilid
+                .api
+                .open_table_db(BID_TABLE_NAME, BID_TABLE_COLUMNS)
+                .await
+                .unwrap();
+            db.store(BID_COLUMN, Bytes::from_static(b"not-a-key"), Bytes::new())
+                .await
+                .unwrap();
+            db.store(
+                BID_COLUMN,
+                table_key(&make_test_record_key(81)),
+                Bytes::from_static(b"\xff garbage"),
+            )
+            .await
+            .unwrap();
+            let good = BidEntry {
+                value: Some((9, [9u8; 32])),
+                ..BidEntry::default()
+            };
+            db.store(BID_COLUMN, table_key(&good_key), good.to_cbor().unwrap())
+                .await
+                .unwrap();
+        }
+
+        let (storage, loaded) = reopened(&veilid.api).await;
+        assert_eq!(loaded, 1);
+        assert_eq!(storage.get_bid(&good_key).await, Some((9, [9u8; 32])));
+
+        veilid.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_memory_only_store_survives_detached_api() {
+        // After the node's API shuts down, writes fail to persist but the
+        // in-memory value is kept for the current session.
+        let veilid = OfflineVeilid::start().await;
+        let listing_key = make_test_record_key(90);
+        let (storage, _) = reopened(&veilid.api).await;
+        veilid.shutdown().await;
+
+        storage.store_bid(&listing_key, 11, [1u8; 32]).await;
+        assert_eq!(storage.get_bid(&listing_key).await, Some((11, [1u8; 32])));
+        let commit = storage
+            .commit_bid(&make_test_record_key(91), 1, [0u8; 32], &listing_key)
+            .await;
+        assert!(commit.is_err());
+        assert_eq!(storage.get_bid_key(&make_test_record_key(91)).await, None);
     }
 }
