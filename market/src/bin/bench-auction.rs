@@ -1166,9 +1166,9 @@ fn playground_veilid_server_path() -> PathBuf {
 const PLAYGROUND_DATA_DIR: &str = "/tmp/veilid-playground-bench";
 /// Per-participant bound on the wait for its own broadcast route.
 const WAIT_ROUTES_TIMEOUT_SECS: u64 = 60;
-/// Per-participant bound on the soft settle wait (peer routes visible,
-/// populated routing table).
-const NETWORK_SETTLE_TIMEOUT_SECS: u64 = 45;
+/// Bound on the soft settle wait (peer routes visible, populated routing
+/// table); all participants wait concurrently.
+const NETWORK_SETTLE_TIMEOUT_SECS: u64 = 60;
 const PLAYGROUND_BASE_PORT: u16 = 5150;
 
 /// Start playground devnet with the given number of nodes.
@@ -1819,13 +1819,13 @@ async fn run_auction_iteration(
         // trial itself shows whether the missing visibility mattered.
         let min_peers = participants.len() - 1;
         let min_network_size = devnet_nodes / 2;
-        for p in &mut participants {
-            if let Err(e) = p
-                .wait_for_routes(NETWORK_SETTLE_TIMEOUT_SECS, min_peers, min_network_size)
-                .await
-            {
-                eprintln!("[bench] Proceeding before settling: {e}");
-            }
+        let settled =
+            futures::future::join_all(participants.iter_mut().map(|p| {
+                p.wait_for_routes(NETWORK_SETTLE_TIMEOUT_SECS, min_peers, min_network_size)
+            }))
+            .await;
+        for e in settled.into_iter().filter_map(Result::err) {
+            eprintln!("[bench] Proceeding before settling: {e}");
         }
         eprintln!("[bench] All routes ready");
 
