@@ -815,8 +815,19 @@ impl HeadlessParticipant {
             .ok_or_else(|| MarketError::Process("Ready event missing signing_pubkey".into()))?
             .to_string();
 
+        // Identity binding: the node ID Veilid reports must be the injected
+        // market signing key (docs/identity-binding.md).
+        let reported = PublicKey::try_from(node_id.as_str())
+            .map_err(|e| MarketError::Process(format!("Ready node_id '{node_id}': {e}")))?;
+        let bound = market::veilid::identity::identity_signer(&reported).map(hex::encode);
+        if bound.as_deref() != Some(signing_pubkey.as_str()) {
+            return Err(MarketError::Process(format!(
+                "Headless node {offset}: Veilid node id {node_id} is not its signing key {signing_pubkey}"
+            )));
+        }
+
         eprintln!(
-            "[E2E] Headless node {} ready: node_id={}...",
+            "[E2E] Headless node {} ready (node id == signing key): node_id={}...",
             offset,
             &node_id[..16.min(node_id.len())]
         );
