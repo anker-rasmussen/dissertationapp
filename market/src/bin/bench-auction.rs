@@ -1166,6 +1166,8 @@ fn playground_veilid_server_path() -> PathBuf {
 const PLAYGROUND_DATA_DIR: &str = "/tmp/veilid-playground-bench";
 /// Per-participant bound on the pre-trial route/peer-visibility wait.
 const WAIT_ROUTES_TIMEOUT_SECS: u64 = 60;
+/// Per-participant bound on the soft wait for a populated routing table.
+const NETWORK_SETTLE_TIMEOUT_SECS: u64 = 30;
 const PLAYGROUND_BASE_PORT: u16 = 5150;
 
 /// Start playground devnet with the given number of nodes.
@@ -1792,21 +1794,15 @@ async fn run_auction_iteration(
             break 'trial;
         }
 
-        // Wait until every participant has a broadcast route, reads every
-        // other participant's route from the master registry and knows at
-        // least half the devnet. A node that attached with a near-empty
-        // routing table (est. network size 0-2) stores and looks up DHT
-        // records on the wrong nodes: starting the trial then made PlaceBid
-        // fail with KeyNotFound, or a bid miss the seller's party set.
-        // Waiting turns that into a settle delay (or a wait_routes failure)
-        // instead of a misattributed place_bid/key_delivery failure.
+        // Wait until every participant has a broadcast route and reads every
+        // other participant's route from the master registry; without that,
+        // announcements cannot reach everyone (hard requirement).
         eprintln!("[bench] Waiting for routes...");
         let min_peers = participants.len() - 1;
-        let min_network_size = devnet_nodes / 2;
         let mut wait_routes_failed = false;
         for p in &mut participants {
             if let Err(e) = p
-                .wait_for_routes(WAIT_ROUTES_TIMEOUT_SECS, min_peers, min_network_size)
+                .wait_for_routes(WAIT_ROUTES_TIMEOUT_SECS, min_peers, 0)
                 .await
             {
                 eprintln!("[bench] WaitForRoutes failed: {e}");
@@ -1817,6 +1813,21 @@ async fn run_auction_iteration(
         if wait_routes_failed {
             row.failure_reason = Some(FailureReason::WaitRoutes.as_str().to_string());
             break 'trial;
+        }
+        // Then give a participant that attached with a near-empty routing
+        // table (est. network size 0-4) time to fill it: such nodes stored and
+        // looked up records where peers could not find them (PlaceBid
+        // KeyNotFound, a bid missing from the seller's party set). Soft: if
+        // the estimate stays low the trial still runs, so the gate never turns
+        // a trial that might succeed into a failure.
+        let min_network_size = devnet_nodes / 2;
+        for p in &mut participants {
+            if let Err(e) = p
+                .wait_for_routes(NETWORK_SETTLE_TIMEOUT_SECS, min_peers, min_network_size)
+                .await
+            {
+                eprintln!("[bench] Proceeding with a sparse routing table: {e}");
+            }
         }
         eprintln!("[bench] All routes ready");
 
