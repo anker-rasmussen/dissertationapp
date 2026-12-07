@@ -1,0 +1,1 @@
+timestamp,machine,git_commit,protocol,num_parties,iteration,netem_delay_ms,wall_clock_secs,mpc_time_secs,data_sent_mb,rounds,global_data_mb
