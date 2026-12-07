@@ -324,3 +324,30 @@ async fn wait_until_online_times_out_when_never_attached() {
     assert!(matches!(err, MarketError::Timeout(_)), "{err:?}");
     veilid.shutdown().await;
 }
+
+#[tokio::test]
+async fn fetch_when_visible_retries_until_a_value_appears() {
+    let mut reads = 0;
+    let value = fetch_when_visible("record", Duration::from_secs(20), || {
+        reads += 1;
+        let read = match reads {
+            1 => Err(MarketError::Dht("Key not found".into())),
+            2 => Ok(None),
+            _ => Ok(Some(reads)),
+        };
+        async move { read }
+    })
+    .await
+    .unwrap();
+    assert_eq!(value, 3);
+}
+
+#[tokio::test]
+async fn fetch_when_visible_gives_up_with_the_last_error() {
+    let err = fetch_when_visible::<(), _, _>("bid record", Duration::from_millis(10), || async {
+        Ok(None)
+    })
+    .await
+    .unwrap_err();
+    assert!(matches!(err, MarketError::NotFound(m) if m.contains("bid record")));
+}

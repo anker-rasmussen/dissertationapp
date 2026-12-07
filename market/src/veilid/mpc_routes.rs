@@ -113,8 +113,19 @@ impl MpcRouteManager {
     }
 
     /// Set the expected signing key per party (used to authenticate acks).
+    ///
+    /// Its keys are this node's party set for the session (the MPC-input
+    /// BidIndex); see [`Self::is_party`].
     pub fn set_party_signers(&mut self, signers: HashMap<PublicKey, [u8; 32]>) {
         self.party_signers = signers;
+    }
+
+    /// Whether `pubkey` is in this node's party set for the session.
+    ///
+    /// Before the set is known (signals buffered or registered ahead of
+    /// route exchange) every authenticated party counts.
+    pub fn is_party(&self, pubkey: &PublicKey) -> bool {
+        self.party_signers.is_empty() || self.party_signers.contains_key(pubkey)
     }
 
     /// Our own registered party count, i.e. `Some` once we entered the
@@ -573,20 +584,28 @@ impl MpcRouteManager {
         is_new
     }
 
-    /// Total number of parties that have signalled readiness.
+    /// Number of parties in our party set that have signalled readiness.
     pub async fn ready_count(&self) -> usize {
-        self.ready_parties.lock().await.len()
+        self.ready_parties
+            .lock()
+            .await
+            .keys()
+            .filter(|party| self.is_party(party))
+            .count()
     }
 
-    /// Check if any registered peer disagrees on the expected party count.
+    /// Check if any party in our set disagrees on the expected party count.
     /// Returns `Some(their_count)` on first mismatch, `None` if all agree.
+    ///
+    /// Signals from outside our set are ignored: if our set misses a bidder,
+    /// the members that did see it report a larger count, which is enough.
     pub async fn check_party_count_mismatch(&self, our_num_parties: u32) -> Option<u32> {
         self.ready_parties
             .lock()
             .await
-            .values()
-            .find(|(count, _)| *count != our_num_parties)
-            .map(|(count, _)| *count)
+            .iter()
+            .find(|(party, (count, _))| self.is_party(party) && *count != our_num_parties)
+            .map(|(_, (count, _))| *count)
     }
 
     /// Clear all ready signals. Used when a party count mismatch is detected
@@ -867,6 +886,32 @@ mod snapshot_tests {
         drop(mgr);
         drop(snapshot);
         drop(manager);
+        veilid.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn signals_from_outside_the_party_set_are_not_counted() {
+        let veilid = OfflineVeilid::start().await;
+        let mut mgr = MpcRouteManager::new(
+            veilid.api.clone(),
+            RoutingContexts::new(veilid.api.clone()),
+            0,
+        );
+        let (member, outsider) = (make_test_public_key(1), make_test_public_key(2));
+
+        // Before the party set is known every authenticated party counts.
+        assert!(mgr.is_party(&outsider));
+
+        mgr.set_party_signers(HashMap::from([(member.clone(), [1; 32])]));
+        assert!(mgr.is_party(&member));
+        assert!(!mgr.is_party(&outsider));
+
+        mgr.register_ready(member, 2, 1).await;
+        mgr.register_ready(outsider, 3, 1).await;
+        assert_eq!(mgr.ready_count().await, 1);
+        assert_eq!(mgr.check_party_count_mismatch(2).await, None);
+        assert_eq!(mgr.check_party_count_mismatch(1).await, Some(2));
+        drop(mgr);
         veilid.shutdown().await;
     }
 }

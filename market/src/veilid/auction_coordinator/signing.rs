@@ -1,85 +1,24 @@
 //! Signing key resolution helpers for auction message authentication.
 
+use std::time::Duration;
+
 use tracing::warn;
 use veilid_core::{PublicKey, RecordKey};
 
 use super::AuctionCoordinator;
-use crate::config::subkeys;
 use crate::error::MarketResult;
 use crate::marketplace::BidRecord;
 
-use super::super::bid_announcement::BidAnnouncementRegistry;
 use super::super::bid_ops::BidOperations;
+use super::super::dht::fetch_when_visible;
 use super::super::identity::{identity_signer, signer_is_identity};
 use super::super::listing_ops::ListingOperations;
 
+/// How long a bid announcement waits for the announced BidRecord to become
+/// readable (the bidder publishes it moments before announcing).
+const BID_RECORD_VISIBILITY_TIMEOUT: Duration = Duration::from_secs(20);
+
 impl AuctionCoordinator {
-    /// Resolve the expected signing key for a bidder in this listing, if known.
-    ///
-    /// Checks DHT BID_ANNOUNCEMENTS first, then falls back to locally-received
-    /// bid announcements. The local fallback is needed because DHT propagation
-    /// can lag behind real-time delivery, causing signer verification to fail
-    /// for parties whose bids are already known locally.
-    pub(super) async fn expected_bidder_signing_key(
-        &self,
-        listing_key: &RecordKey,
-        bidder: &PublicKey,
-    ) -> MarketResult<Option<[u8; 32]>> {
-        // Try DHT BID_ANNOUNCEMENTS first (authoritative).
-        let bid_record_key = if let Some(registry_data) = self
-            .dht
-            .get_value_at_subkey(listing_key, subkeys::BID_ANNOUNCEMENTS, true)
-            .await?
-        {
-            let registry = BidAnnouncementRegistry::from_bytes(&registry_data)?;
-            registry
-                .announcements
-                .iter()
-                .find(|(b, _, _)| b == bidder)
-                .map(|(_, key, _)| key.clone())
-        } else {
-            None
-        };
-
-        // Fallback: check locally-received bid announcements.
-        let bid_record_key = if let Some(k) = bid_record_key {
-            k
-        } else {
-            let local = self.logic.get_bid_announcements(listing_key).await;
-            let Some(k) = local
-                .as_ref()
-                .and_then(|l| l.iter().find(|(b, _)| b == bidder))
-                .map(|(_, key)| key.clone())
-            else {
-                return Ok(None);
-            };
-            k
-        };
-
-        let bid_ops = BidOperations::new(self.dht.clone());
-        let Some(bid_record) = bid_ops.fetch_bid(&bid_record_key).await? else {
-            return Ok(None);
-        };
-
-        if bid_record.listing_key != *listing_key || bid_record.bidder != *bidder {
-            warn!(
-                "Bid record identity mismatch for bidder {} on listing {}",
-                bidder, listing_key
-            );
-            return Ok(None);
-        }
-
-        if !bid_record.is_signer_bound() {
-            warn!(
-                "Bid record for bidder {} is not signed by the bidder's identity; rejecting",
-                bidder
-            );
-            return Ok(None);
-        }
-
-        Ok(Some(bid_record.signing_pubkey))
-    }
-
     /// Resolve the expected signing key for a listing's seller, if known.
     pub(super) async fn seller_signing_key_for_listing(
         &self,
@@ -103,13 +42,23 @@ impl AuctionCoordinator {
         bid_record_key: &RecordKey,
         signer: [u8; 32],
     ) -> MarketResult<bool> {
+        // The bidder announces right after publishing, so its record may not
+        // be readable here yet. Dropping the announcement then would leave the
+        // bidder out of this node's party set for good (the sender only sees
+        // the receipt ACK), so wait for the record instead.
         let bid_ops = BidOperations::new(self.dht.clone());
-        let Some(bid_record) = bid_ops.fetch_bid(bid_record_key).await? else {
-            warn!(
-                "Rejecting bid announcement: bid record {} not found",
-                bid_record_key
-            );
-            return Ok(false);
+        let bid_record = match fetch_when_visible(
+            &format!("Bid record {bid_record_key}"),
+            BID_RECORD_VISIBILITY_TIMEOUT,
+            || bid_ops.fetch_bid(bid_record_key),
+        )
+        .await
+        {
+            Ok(record) => record,
+            Err(e) => {
+                warn!("Rejecting bid announcement: bid record {bid_record_key} unreadable: {e}");
+                return Ok(false);
+            }
         };
 
         Ok(bid_announcement_binding_ok(
@@ -176,6 +125,7 @@ pub(super) fn bid_announcement_binding_ok(
 mod tests {
     use super::*;
     use crate::mocks::make_test_record_key;
+    use crate::veilid::bid_announcement::BidAnnouncementRegistry;
     use crate::veilid::identity::identity_public_key;
     use ed25519_dalek::SigningKey;
 

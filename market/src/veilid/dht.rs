@@ -131,6 +131,39 @@ fn check_value_size(len: usize) -> MarketResult<()> {
     Ok(())
 }
 
+/// Interval between reads while waiting for a record to become visible.
+const VISIBILITY_RETRY_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Run `fetch` until it yields a value or `timeout` elapses.
+///
+/// A record another node created moments ago may not be readable here yet:
+/// the open's network inspect answers `KeyNotFound`, or the subkey has no
+/// value. Both mean "not yet", so errors and `None` alike are retried; on
+/// timeout the last error is returned (`NotFound` naming `what` for `None`).
+pub async fn fetch_when_visible<T, F, Fut>(
+    what: &str,
+    timeout: Duration,
+    mut fetch: F,
+) -> MarketResult<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = MarketResult<Option<T>>>,
+{
+    let start = tokio::time::Instant::now();
+    loop {
+        let err = match fetch().await {
+            Ok(Some(value)) => return Ok(value),
+            Ok(None) => MarketError::NotFound(format!("{what} has no value yet")),
+            Err(e) => e,
+        };
+        if start.elapsed() >= timeout {
+            return Err(err);
+        }
+        debug!("{what} not readable yet, retrying: {err}");
+        tokio::time::sleep(VISIBILITY_RETRY_INTERVAL).await;
+    }
+}
+
 /// DHT operations wrapper for Veilid.
 ///
 /// Always uses Veilid's default safe routing, in both devnet and production.

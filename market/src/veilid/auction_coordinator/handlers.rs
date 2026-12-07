@@ -13,7 +13,7 @@ use crate::traits::DhtStore;
 
 use super::super::bid_announcement::{AuctionMessage, BidAnnouncementRegistry};
 use super::super::dht::{DHTOperations, OwnedDHTRecord};
-use super::super::identity::identity_signer;
+use super::super::identity::{identity_signer, signer_is_identity};
 use super::super::key_delivery;
 use super::super::listing_ops::ListingOperations;
 use super::super::mpc_orchestrator::{AuctionPhase, MpcOrchestrator};
@@ -377,18 +377,11 @@ impl AuctionCoordinator {
             listing_key, party_pubkey
         );
 
-        let Some(expected_signer) = self
-            .expected_bidder_signing_key(&listing_key, &party_pubkey)
-            .await?
-        else {
+        // A party's identity is its signing key (identity-binding.md), so
+        // this needs no lookup and cannot race the party's bid announcement.
+        if !signer_is_identity(&party_pubkey, &signer) {
             warn!(
-                "Rejecting MPC route announcement for listing {listing_key}: signer binding not found for party {party_pubkey}"
-            );
-            return Ok(());
-        };
-        if expected_signer != signer {
-            warn!(
-                "Rejecting MPC route announcement for listing {listing_key}: signer mismatch for party {party_pubkey}"
+                "Rejecting MPC route announcement for listing {listing_key}: not signed by party {party_pubkey}"
             );
             return Ok(());
         }
@@ -399,11 +392,15 @@ impl AuctionCoordinator {
         };
 
         if let Some(manager) = manager {
+            let manager = manager.lock().await;
+            if !manager.is_party(&party_pubkey) {
+                debug!("Ignoring MPC route announcement for listing {listing_key}: {party_pubkey} is not in our party set");
+                return Ok(());
+            }
             manager
-                .lock()
-                .await
                 .register_route_announcement(party_pubkey, route_blob)
                 .await?;
+            drop(manager);
         } else {
             debug!(
                 "Buffering MPC route announcement for unwatched auction {}",
@@ -435,18 +432,9 @@ impl AuctionCoordinator {
             listing_key, party_pubkey
         );
 
-        let Some(expected_signer) = self
-            .expected_bidder_signing_key(&listing_key, &party_pubkey)
-            .await?
-        else {
+        if !signer_is_identity(&party_pubkey, &signer) {
             warn!(
-                "Rejecting MpcReady for listing {listing_key}: signer binding not found for party {party_pubkey}"
-            );
-            return Ok(false);
-        };
-        if expected_signer != signer {
-            warn!(
-                "Rejecting MpcReady for listing {listing_key}: signer mismatch for party {party_pubkey}"
+                "Rejecting MpcReady for listing {listing_key}: not signed by party {party_pubkey}"
             );
             return Ok(false);
         }
@@ -457,11 +445,17 @@ impl AuctionCoordinator {
         };
 
         if let Some(manager) = manager {
+            let manager = manager.lock().await;
+            // A party outside our set has a different view of the bids; the
+            // members that share its view report the count mismatch for it.
+            if !manager.is_party(&party_pubkey) {
+                debug!("Ignoring MpcReady for listing {listing_key}: {party_pubkey} is not in our party set");
+                return Ok(false);
+            }
             manager
-                .lock()
-                .await
                 .register_ready(party_pubkey, num_parties, timestamp)
                 .await;
+            drop(manager);
             Ok(true)
         } else {
             debug!("Buffering MpcReady for unwatched auction {}", listing_key);
@@ -492,18 +486,11 @@ impl AuctionCoordinator {
             listing_key, winner
         );
 
-        let Some(expected_signer) = self
-            .expected_bidder_signing_key(&listing_key, &winner)
-            .await?
-        else {
+        // Only the winner can sign as the winner; whether it really won is
+        // checked against the MPC-input commitments below.
+        if !signer_is_identity(&winner, &signer) {
             warn!(
-                "Rejecting WinnerBidReveal for listing {listing_key}: signer binding not found for winner {winner}"
-            );
-            return Ok(());
-        };
-        if expected_signer != signer {
-            warn!(
-                "Rejecting WinnerBidReveal for listing {listing_key}: signer mismatch for winner {winner}"
+                "Rejecting WinnerBidReveal for listing {listing_key}: not signed by winner {winner}"
             );
             return Ok(());
         }

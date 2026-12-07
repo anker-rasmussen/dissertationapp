@@ -6,6 +6,7 @@
 use crate::error::{MarketError, MarketResult};
 use crate::shared_state::SharedAppState;
 use crate::traits::{SystemTimeProvider, TimeProvider};
+use crate::veilid::dht::fetch_when_visible;
 use crate::{
     encrypt_content, generate_key, validate_bid_amount, Bid, BidOperations, BidRecord, BidStorage,
     CatalogEntry, DHTOperations, DhtStore, Listing, ListingOperations, PublicListing,
@@ -176,29 +177,16 @@ fn ensure_bidding_open(listing: &PublicListing, now: u64) -> MarketResult<()> {
 /// How long `submit_bid` waits for a freshly created listing to become readable.
 const LISTING_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
-/// Fetch a listing for bidding, retrying while it is not yet visible.
-///
-/// A listing announced moments ago may not be readable from this node yet
-/// (`KeyNotFound` from the open's network inspect, or no value), so treat
-/// both as "not yet" until `LISTING_FETCH_TIMEOUT`.
+/// Fetch a listing for bidding, waiting (bounded) until it is visible here.
 async fn fetch_listing_for_bid(
     dht: &DHTOperations,
     key: &RecordKey,
 ) -> MarketResult<PublicListing> {
     let listing_ops = ListingOperations::new(dht.clone());
-    let start = std::time::Instant::now();
-    loop {
-        let err = match listing_ops.get_listing(key).await {
-            Ok(Some(listing)) => return Ok(listing),
-            Ok(None) => MarketError::NotFound(format!("Listing {key} has no value yet")),
-            Err(e) => e,
-        };
-        if start.elapsed() >= LISTING_FETCH_TIMEOUT {
-            return Err(err);
-        }
-        debug!("Listing {key} not readable yet, retrying: {err}");
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    }
+    fetch_when_visible(&format!("Listing {key}"), LISTING_FETCH_TIMEOUT, || {
+        listing_ops.get_listing(key)
+    })
+    .await
 }
 
 /// Submit a bid on a listing.
