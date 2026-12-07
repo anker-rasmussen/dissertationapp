@@ -436,6 +436,12 @@ impl RegistryOperations {
         self.local_registry.add_seller(entry);
     }
 
+    /// Read-merge-write the local replica once more (see
+    /// `AuctionCoordinator::spawn_registry_settle`).
+    pub async fn republish(&mut self) -> MarketResult<()> {
+        self.flush_registry_to_dht().await
+    }
+
     /// Register (or update) this node's broadcast route via local-replica merge.
     pub async fn register_route(&mut self, node_id: &str, route_blob: Vec<u8>) -> MarketResult<()> {
         // The startup open may have given up (network not ready); retry it

@@ -24,6 +24,10 @@ const UNWATCHED_POLL: Duration = Duration::from_secs(1);
 /// With enough bids to run an auction, how long a quiet spell (no new
 /// announcement) must last before the bid set counts as stable.
 const STABLE_QUIET: Duration = Duration::from_secs(1);
+/// Least delay before the one-off registry republish after publishing our
+/// route, and the random spread on top of it.
+const REGISTRY_SETTLE_MIN_DELAY: Duration = Duration::from_secs(1);
+const REGISTRY_SETTLE_JITTER_MS: u64 = 5_000;
 
 impl AuctionCoordinator {
     /// Handle `VeilidUpdate::RouteChange`: drop a dead broadcast route (the
@@ -147,6 +151,31 @@ impl AuctionCoordinator {
         Ok(Some(route_id))
     }
 
+    /// Republish the master registry once, after a random delay.
+    ///
+    /// On a fresh network every node registers its route at nearly the same
+    /// moment. Concurrent writes of the shared subkey at one sequence number
+    /// can leave storage nodes holding different values while each writer is
+    /// told it won; readers on either side then never see the other side's
+    /// routes, and nobody writes again (bench: a peer route invisible for
+    /// 60+ s). One more read-merge-write at a jittered time lands at a higher
+    /// sequence number and carries the union of what that node can read.
+    fn spawn_registry_settle(&self) {
+        let ops = Arc::clone(&self.registry_ops);
+        let token = self.shutdown.clone();
+        let jitter = Duration::from_millis(rand::random::<u64>() % REGISTRY_SETTLE_JITTER_MS);
+        tokio::spawn(async move {
+            tokio::select! {
+                () = token.cancelled() => {}
+                () = tokio::time::sleep(REGISTRY_SETTLE_MIN_DELAY + jitter) => {
+                    if let Err(e) = ops.lock().await.republish().await {
+                        debug!("Registry settle republish failed: {e}");
+                    }
+                }
+            }
+        });
+    }
+
     /// Allocate and publish a broadcast route if none is allocated.
     async fn ensure_broadcast_route(&self) -> MarketResult<()> {
         if !self.has_broadcast_route().await {
@@ -237,7 +266,10 @@ impl AuctionCoordinator {
                 let current_route = monitor_self.broadcast_route.lock().await.id().cloned();
                 if current_route.is_some() && current_route != published_route {
                     match monitor_self.publish_broadcast_route().await {
-                        Ok(id) => published_route = id,
+                        Ok(id) => {
+                            published_route = id;
+                            monitor_self.spawn_registry_settle();
+                        }
                         Err(e) => {
                             warn!(
                                 "Failed to publish broadcast route (tick {}): {}",
