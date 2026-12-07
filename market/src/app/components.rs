@@ -10,6 +10,64 @@ use market::actions::{
 };
 use market::marketplace::listing::PublicListing;
 
+/// Fallback poll interval while a registry watch is installed.
+const REGISTRY_FALLBACK_POLL: std::time::Duration = std::time::Duration::from_secs(15);
+/// Poll interval while no watch is installed (registry key unknown or watch failed).
+const REGISTRY_UNWATCHED_POLL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Sleep until the registry record changes or the fallback timer fires.
+///
+/// Keeps `watch` subscribed to `registry_key`, re-subscribing when the key
+/// changes or the hub goes away. A failed subscription is logged at debug
+/// and the shorter unwatched poll is used instead.
+async fn wait_for_registry_refresh<D: market::DhtStore>(
+    watch: &mut Option<(RecordKey, market::veilid::dht::DhtWatch)>,
+    dht: Option<&D>,
+    registry_key: Option<RecordKey>,
+) {
+    wait_for_registry_refresh_with(
+        watch,
+        dht,
+        registry_key,
+        REGISTRY_FALLBACK_POLL,
+        REGISTRY_UNWATCHED_POLL,
+    )
+    .await;
+}
+
+async fn wait_for_registry_refresh_with<D: market::DhtStore>(
+    watch: &mut Option<(RecordKey, market::veilid::dht::DhtWatch)>,
+    dht: Option<&D>,
+    registry_key: Option<RecordKey>,
+    watched_poll: std::time::Duration,
+    unwatched_poll: std::time::Duration,
+) {
+    if watch.as_ref().map(|(k, _)| k) != registry_key.as_ref() {
+        *watch = None;
+        if let (Some(dht), Some(key)) = (dht, registry_key) {
+            match dht
+                .watch_subkeys(&key, veilid_core::ValueSubkeyRangeSet::full())
+                .await
+            {
+                Ok(w) => *watch = Some((key, w)),
+                Err(e) => tracing::debug!("registry watch unavailable, polling: {e}"),
+            }
+        }
+    }
+    let Some((_, w)) = watch.as_mut() else {
+        tokio::time::sleep(unwatched_poll).await;
+        return;
+    };
+    tokio::select! {
+        change = w.recv() => {
+            if change.is_none() {
+                *watch = None; // hub gone: re-subscribe next round
+            }
+        }
+        () = tokio::time::sleep(watched_poll) => {}
+    }
+}
+
 /// Build a `ListingInfo` from a fetched listing + coordinator state.
 async fn build_listing_info(
     state: &SharedAppState,
@@ -370,7 +428,10 @@ pub fn ListingBrowser(
     let bid_amount = use_signal(|| String::from("10"));
     let mut bid_result = use_signal(String::new);
 
-    // Auto-discover listings from registry every 5s.
+    // Auto-discover listings from the registry. Refreshes when a watch on the
+    // master registry record fires, with a slow fallback poll (watches may
+    // lag or never fire on small devnets, and listings live in seller catalogs
+    // the registry watch doesn't cover).
     // Auto-selecting the first listing is demo-only behaviour; in interactive
     // mode (`make run`) the user picks a listing manually.
     let is_demo = std::env::args().any(|a| a == "--demo-role");
@@ -378,8 +439,8 @@ pub fn ListingBrowser(
     let _registry_poller = use_resource(move || {
         let state = registry_state.clone();
         async move {
+            let mut watch: Option<(RecordKey, market::veilid::dht::DhtWatch)> = None;
             loop {
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                 if let Ok(listings) = fetch_registry_listings(&state).await {
                     let mut current = known_listings.write();
                     for (key, title) in &listings {
@@ -395,6 +456,13 @@ pub fn ListingBrowser(
                         }
                     }
                 }
+
+                let registry_key = match state.coordinator() {
+                    Some(c) => c.registry_ops().lock().await.master_registry_key(),
+                    None => None,
+                };
+                let dht = state.dht_operations();
+                wait_for_registry_refresh(&mut watch, dht.as_ref(), registry_key).await;
             }
         }
     });
@@ -968,5 +1036,118 @@ pub fn app() -> Element {
                 known_listings: known_listings,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use market::mocks::{make_test_public_key, SharedDhtHandle};
+    use market::DhtStore;
+    use std::time::{Duration, Instant};
+
+    const LONG: Duration = Duration::from_secs(30);
+    const SHORT: Duration = Duration::from_millis(50);
+
+    #[tokio::test]
+    async fn wakes_on_remote_write_well_before_fallback() {
+        let shared = SharedDhtHandle::new();
+        let writer = shared.create_party_view(make_test_public_key(1));
+        let reader = shared.create_party_view(make_test_public_key(2));
+        let record = writer.create_record().await.unwrap();
+        let mut watch = None;
+        // First call installs the watch; the write lands while it waits.
+        let write = async {
+            tokio::time::sleep(SHORT).await;
+            writer.set_subkey(&record, 0, b"x".to_vec()).await.unwrap();
+        };
+        let start = Instant::now();
+        tokio::join!(
+            wait_for_registry_refresh_with(
+                &mut watch,
+                Some(&reader),
+                Some(record.key.clone()),
+                LONG,
+                LONG
+            ),
+            write
+        );
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(watch.is_some());
+    }
+
+    #[tokio::test]
+    async fn expired_watch_wakes_for_reread() {
+        let shared = SharedDhtHandle::new();
+        let writer = shared.create_party_view(make_test_public_key(1));
+        let reader = shared.create_party_view(make_test_public_key(2));
+        let record = writer.create_record().await.unwrap();
+        let mut watch = None;
+        wait_for_registry_refresh_with(
+            &mut watch,
+            Some(&reader),
+            Some(record.key.clone()),
+            SHORT,
+            SHORT,
+        )
+        .await;
+        reader.expire_watch(&record.key);
+        let start = Instant::now();
+        wait_for_registry_refresh_with(
+            &mut watch,
+            Some(&reader),
+            Some(record.key.clone()),
+            LONG,
+            LONG,
+        )
+        .await;
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_timer_when_watch_never_fires() {
+        let shared = SharedDhtHandle::new();
+        let reader = shared.create_party_view(make_test_public_key(2));
+        let record = reader.create_record().await.unwrap();
+        let mut watch = None;
+        let start = Instant::now();
+        wait_for_registry_refresh_with(
+            &mut watch,
+            Some(&reader),
+            Some(record.key.clone()),
+            SHORT,
+            LONG,
+        )
+        .await;
+        assert!(start.elapsed() >= SHORT && start.elapsed() < Duration::from_secs(5));
+        assert!(watch.is_some());
+    }
+
+    #[tokio::test]
+    async fn unknown_or_unwatchable_key_uses_unwatched_poll() {
+        let reader = SharedDhtHandle::new().create_party_view(make_test_public_key(2));
+        let mut watch = None;
+        // No key yet.
+        wait_for_registry_refresh_with(&mut watch, Some(&reader), None, LONG, SHORT).await;
+        assert!(watch.is_none());
+        // Key of a record that does not exist: watch fails, still returns.
+        let missing = market::mocks::make_test_record_key(999);
+        wait_for_registry_refresh_with(&mut watch, Some(&reader), Some(missing), LONG, SHORT).await;
+        assert!(watch.is_none());
+    }
+
+    #[tokio::test]
+    async fn resubscribes_when_key_changes() {
+        let shared = SharedDhtHandle::new();
+        let node = shared.create_party_view(make_test_public_key(1));
+        let a = node.create_record().await.unwrap();
+        let b = node.create_record().await.unwrap();
+        let mut watch = None;
+        wait_for_registry_refresh_with(&mut watch, Some(&node), Some(a.key.clone()), SHORT, SHORT)
+            .await;
+        assert_eq!(watch.as_ref().map(|(k, _)| k), Some(&a.key));
+        wait_for_registry_refresh_with(&mut watch, Some(&node), Some(b.key.clone()), SHORT, SHORT)
+            .await;
+        assert_eq!(watch.as_ref().map(|(k, _)| k), Some(&b.key));
     }
 }
