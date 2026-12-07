@@ -197,7 +197,13 @@ impl BidStorage {
         ))
     }
 
-    /// Atomically record a placed bid's value/nonce and DHT bid record key.
+    /// Atomically record a placed bid's value/nonce, DHT bid record key and
+    /// the bid record's owner keypair in a single persisted write.
+    ///
+    /// The owner keypair is retained so we can write MPC route blobs to the
+    /// bid record's subkey 1 during DHT-backed MPC route exchange; recording
+    /// it in the same write means a crash cannot leave a committed bid
+    /// without its owner.
     ///
     /// Refuses with a `Validation` error if a bid key is already committed
     /// for this listing: overwriting the local value/nonce would no longer
@@ -213,6 +219,7 @@ impl BidStorage {
         value: u64,
         nonce: [u8; 32],
         bid_key: &RecordKey,
+        owner: KeyPair,
     ) -> MarketResult<()> {
         self.inner
             .write()
@@ -223,6 +230,7 @@ impl BidStorage {
                 }
                 entry.value = Some((value, nonce));
                 entry.bid_key = Some(bid_key.clone());
+                entry.owner_keypair = Some(owner);
                 Ok(())
             })
             .await
@@ -245,15 +253,6 @@ impl BidStorage {
     pub async fn get_bid_key(&self, listing_key: &RecordKey) -> Option<RecordKey> {
         let inner = self.inner.read().await;
         inner.bids.get(listing_key).and_then(|e| e.bid_key.clone())
-    }
-
-    /// Store the owner keypair for a bid DHT record.
-    ///
-    /// Retained so we can write MPC route blobs to the bid record's subkey 1
-    /// during DHT-backed MPC route exchange.
-    pub async fn store_bid_owner(&self, listing_key: &RecordKey, keypair: KeyPair) {
-        self.update_or_warn(listing_key, |e| e.owner_keypair = Some(keypair))
-            .await;
     }
 
     /// Retrieve the stored owner keypair for a bid DHT record.
@@ -318,19 +317,33 @@ mod tests {
         let storage = BidStorage::new();
         let listing_key = make_test_record_key(10);
         let first_key = make_test_record_key(11);
+        let first_owner = make_test_keypair(1);
         storage
-            .commit_bid(&listing_key, 100, [1u8; 32], &first_key)
+            .commit_bid(
+                &listing_key,
+                100,
+                [1u8; 32],
+                &first_key,
+                first_owner.clone(),
+            )
             .await
             .unwrap();
 
         let second = storage
-            .commit_bid(&listing_key, 200, [2u8; 32], &make_test_record_key(12))
+            .commit_bid(
+                &listing_key,
+                200,
+                [2u8; 32],
+                &make_test_record_key(12),
+                make_test_keypair(2),
+            )
             .await;
         assert!(matches!(second, Err(MarketError::Validation(_))));
 
-        // First bid's value, nonce and key are preserved for verification.
+        // First bid's value, nonce, key and owner are preserved.
         assert_eq!(storage.get_bid(&listing_key).await, Some((100, [1u8; 32])));
         assert_eq!(storage.get_bid_key(&listing_key).await, Some(first_key));
+        assert_eq!(storage.get_bid_owner(&listing_key).await, Some(first_owner));
     }
 
     #[tokio::test]
@@ -343,6 +356,7 @@ mod tests {
                     i,
                     [0u8; 32],
                     &make_test_record_key(i + 100),
+                    make_test_keypair(1),
                 )
                 .await
                 .unwrap();
@@ -481,10 +495,9 @@ mod tests {
         let (storage, loaded) = reopened(&veilid.api).await;
         assert_eq!(loaded, 0);
         storage
-            .commit_bid(&listing_key, 750, [5u8; 32], &bid_key)
+            .commit_bid(&listing_key, 750, [5u8; 32], &bid_key, owner.clone())
             .await
             .unwrap();
-        storage.store_bid_owner(&listing_key, owner.clone()).await;
         drop(storage);
 
         let (restored, loaded) = reopened(&veilid.api).await;
@@ -502,17 +515,30 @@ mod tests {
         let veilid = OfflineVeilid::start().await;
         let listing_key = make_test_record_key(40);
         let first_key = make_test_record_key(41);
+        let first_owner = make_test_keypair(4);
 
         let (storage, _) = reopened(&veilid.api).await;
         storage
-            .commit_bid(&listing_key, 100, [1u8; 32], &first_key)
+            .commit_bid(
+                &listing_key,
+                100,
+                [1u8; 32],
+                &first_key,
+                first_owner.clone(),
+            )
             .await
             .unwrap();
         drop(storage);
 
         let (restored, _) = reopened(&veilid.api).await;
         let second = restored
-            .commit_bid(&listing_key, 200, [2u8; 32], &make_test_record_key(42))
+            .commit_bid(
+                &listing_key,
+                200,
+                [2u8; 32],
+                &make_test_record_key(42),
+                make_test_keypair(5),
+            )
             .await;
         assert!(matches!(second, Err(MarketError::Validation(_))));
         drop(restored);
@@ -521,6 +547,7 @@ mod tests {
         let (again, _) = reopened(&veilid.api).await;
         assert_eq!(again.get_bid(&listing_key).await, Some((100, [1u8; 32])));
         assert_eq!(again.get_bid_key(&listing_key).await, Some(first_key));
+        assert_eq!(again.get_bid_owner(&listing_key).await, Some(first_owner));
 
         veilid.shutdown().await;
     }
@@ -541,6 +568,7 @@ mod tests {
                         u64::from(i),
                         [i; 32],
                         &make_test_record_key(60 + u64::from(i)),
+                        make_test_keypair(i),
                     )
                     .await
                     .map(|()| i)
@@ -632,7 +660,13 @@ mod tests {
         storage.store_bid(&listing_key, 11, [1u8; 32]).await;
         assert_eq!(storage.get_bid(&listing_key).await, Some((11, [1u8; 32])));
         let commit = storage
-            .commit_bid(&make_test_record_key(91), 1, [0u8; 32], &listing_key)
+            .commit_bid(
+                &make_test_record_key(91),
+                1,
+                [0u8; 32],
+                &listing_key,
+                make_test_keypair(1),
+            )
             .await;
         assert!(commit.is_err());
         assert_eq!(storage.get_bid_key(&make_test_record_key(91)).await, None);

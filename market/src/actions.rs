@@ -274,19 +274,21 @@ pub async fn submit_bid(
     let bid_record_own = bid_ops.publish_bid(bid_record.clone()).await?;
     bid_record.bid_key = bid_record_own.key.clone();
 
-    // Atomically commit value/nonce + bid_key locally (refuses a concurrent
-    // second bid that raced past the early check above).
+    // Atomically commit value/nonce + bid_key + owner keypair locally in one
+    // write (refuses a concurrent second bid that raced past the early check
+    // above). The owner keypair lets us write MPC route blobs to this bid
+    // record's subkey 1 during DHT-backed route exchange.
     state
         .bid_storage
-        .commit_bid(&listing_record_key, amount, nonce, &bid_record.bid_key)
+        .commit_bid(
+            &listing_record_key,
+            amount,
+            nonce,
+            &bid_record.bid_key,
+            bid_record_own.owner.clone(),
+        )
         .await?;
-    // Retain the owner keypair so we can write MPC route blobs to this
-    // bid record's subkey 1 during DHT-backed route exchange.
-    state
-        .bid_storage
-        .store_bid_owner(&listing_record_key, bid_record_own.owner.clone())
-        .await;
-    debug!("Committed bid value and key locally for MPC coordination");
+    debug!("Committed bid value, key and owner locally for MPC coordination");
 
     // Broadcast bid announcement
     if let Some(coordinator) = state.coordinator() {
