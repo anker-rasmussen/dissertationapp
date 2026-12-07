@@ -656,7 +656,7 @@ impl AuctionCoordinator {
         // Release broadcast route
         let route_id = self.broadcast_route_id.lock().await.take();
         if let Some(route_id) = route_id {
-            if let Err(e) = self.api.release_private_route(route_id) {
+            if let Err(e) = crate::veilid::peer_routes::release_own_route(&self.api, route_id) {
                 warn!("Failed to release broadcast route: {}", e);
             } else {
                 info!("Released broadcast route");

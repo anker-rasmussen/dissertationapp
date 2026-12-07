@@ -20,6 +20,7 @@ pub mod mpc_routes;
 mod mpc_verification;
 pub use mpc_verification::verify_commitment;
 pub mod node;
+pub mod peer_routes;
 pub mod registry;
 pub mod registry_types;
 

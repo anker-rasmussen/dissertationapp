@@ -414,7 +414,7 @@ impl MpcTunnelProxy {
             for &pid in &still_missing {
                 let blob = self.inner.party_blobs.lock().await.get(&pid).cloned();
                 if let Some(blob) = blob {
-                    match self.inner.api.import_remote_private_route(blob) {
+                    match crate::veilid::peer_routes::import_peer_route(&self.inner.api, blob) {
                         Ok(new_route) => {
                             self.inner.party_routes.lock().await.insert(pid, new_route);
                             debug!("Party {my_pid}: restored route for Party {pid}");

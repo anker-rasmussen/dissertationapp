@@ -9,6 +9,7 @@ use crate::error::MarketResult;
 
 use super::super::bid_announcement::AuctionMessage;
 use crate::veilid::listing_ops::ListingOperations;
+use crate::veilid::peer_routes::send_via_peer_routes;
 
 impl AuctionCoordinator {
     /// Broadcast our bid announcement to all known peers via AppMessage
@@ -187,28 +188,13 @@ impl AuctionCoordinator {
 
         let routing_context = self.api.routing_context()?;
 
-        let mut delivered = Vec::new();
-        for (node_id, blob) in &route_blobs {
-            match self.api.import_remote_private_route(blob.clone()) {
-                Ok(route_id) => {
-                    match routing_context
-                        .app_call(Target::RouteId(route_id.clone()), data.to_vec())
-                        .await
-                    {
-                        Ok(_) => {
-                            delivered.push(node_id.clone());
-                        }
-                        Err(e) => {
-                            debug!("Failed to send to node {} via route: {}", node_id, e);
-                        }
-                    }
-                    let _ = self.api.release_private_route(route_id);
-                }
-                Err(e) => {
-                    debug!("Failed to import route for node {}: {}", node_id, e);
-                }
-            }
-        }
+        // Imported handles are shared with the MPC tunnel and route managers
+        // (a peer's MPC route is usually its broadcast route), so they are
+        // never released here; see `peer_routes`.
+        let delivered = send_via_peer_routes(&self.api, &route_blobs, "broadcast", |route_id| {
+            routing_context.app_call(Target::RouteId(route_id), data.to_vec())
+        })
+        .await;
 
         if delivered.is_empty() {
             warn!("Broadcast failed for all {} route blobs", route_blobs.len());

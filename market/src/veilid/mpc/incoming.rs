@@ -9,6 +9,7 @@ use tracing::{debug, error, info, warn};
 use super::{party_port, MpcMessage, MpcTunnelProxy, SessionKey, SEND_PIPELINE_DEPTH};
 use crate::error::{MarketError, MarketResult};
 use crate::veilid::bid_announcement::bincode_deserialize_limited;
+use crate::veilid::peer_routes::import_peer_route;
 
 impl MpcTunnelProxy {
     /// Process incoming MPC message bytes (inner `MpcMessage` already extracted
@@ -143,11 +144,7 @@ impl MpcTunnelProxy {
                     source_party_id,
                     route_blob.len()
                 );
-                match self
-                    .inner
-                    .api
-                    .import_remote_private_route(route_blob.clone())
-                {
+                match import_peer_route(&self.inner.api, route_blob.clone()) {
                     Ok(new_route) => {
                         self.apply_route_update(source_party_id, new_route.clone(), route_blob)
                             .await;

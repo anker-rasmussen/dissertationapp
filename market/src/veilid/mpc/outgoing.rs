@@ -10,6 +10,7 @@ use tracing::{debug, error, info, warn};
 
 use super::{MpcMessage, MpcTunnelProxy, SEND_PIPELINE_DEPTH};
 use crate::error::{MarketError, MarketResult};
+use crate::veilid::peer_routes::import_peer_route;
 use veilid_core::RouteId;
 
 impl MpcTunnelProxy {
@@ -255,7 +256,7 @@ impl MpcTunnelProxy {
             .await
             .get(&party_id)
             .cloned()?;
-        match self.inner.api.import_remote_private_route(blob) {
+        match import_peer_route(&self.inner.api, blob) {
             Ok(route) => {
                 self.inner
                     .party_routes
@@ -300,22 +301,44 @@ impl MpcTunnelProxy {
         );
     }
 
-    /// Proactively reimport all party route blobs when route deaths are detected.
+    /// Re-import the routes of parties whose current handle was reported dead.
+    ///
+    /// Parties on unaffected routes are left alone, and nothing is torn
+    /// down: re-import is idempotent and in-flight sends keep their state.
     pub async fn handle_dead_routes(&self, dead: &[veilid_core::RouteId]) {
         if dead.is_empty() {
             return;
         }
-        // Snapshot blobs without holding the lock across import calls.
-        let blobs: Vec<(usize, Vec<u8>)> = self
+        let affected: Vec<usize> = self
             .inner
             .party_blobs
             .lock()
             .await
-            .iter()
-            .map(|(&pid, blob)| (pid, blob.clone()))
+            .keys()
+            .copied()
             .collect();
+        let mut needed = Vec::new();
+        for pid in affected {
+            let snapshot = self.inner.party_routes.lock().await.get(&pid).cloned();
+            let current = self.get_party_route(pid).await;
+            if [snapshot, current]
+                .iter()
+                .flatten()
+                .any(|r| dead.contains(r))
+            {
+                needed.push(pid);
+            }
+        }
+        // Snapshot blobs without holding the lock across import calls.
+        let blobs: Vec<(usize, Vec<u8>)> = {
+            let party_blobs = self.inner.party_blobs.lock().await;
+            needed
+                .into_iter()
+                .filter_map(|pid| party_blobs.get(&pid).map(|b| (pid, b.clone())))
+                .collect()
+        };
         for (pid, blob) in blobs {
-            match self.inner.api.import_remote_private_route(blob) {
+            match import_peer_route(&self.inner.api, blob) {
                 Ok(new_route) => {
                     self.inner.party_routes.lock().await.insert(pid, new_route);
                 }

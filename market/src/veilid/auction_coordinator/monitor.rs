@@ -9,6 +9,7 @@ use super::AuctionCoordinator;
 use crate::config;
 use crate::error::{MarketError, MarketResult};
 use crate::marketplace::PublicListing;
+use crate::veilid::peer_routes::allocate_own_route;
 
 impl AuctionCoordinator {
     /// Handle `VeilidUpdate::RouteChange`: re-import dead remote routes and
@@ -52,8 +53,8 @@ impl AuctionCoordinator {
             }
         }
 
-        // Refresh all active MPC tunnel proxy routes.
-        // Proactively reimport all party blobs on any route death.
+        // Refresh MPC tunnel proxy routes whose handle was reported dead
+        // (re-import only; nothing in flight is torn down).
         let all_dead: Vec<_> = dead_routes
             .iter()
             .chain(dead_remote_routes.iter())
@@ -78,28 +79,19 @@ impl AuctionCoordinator {
     /// Create a private route for this node and register it in the master registry
     /// so that other nodes can send us messages via `Target::RouteId`.
     async fn create_and_register_broadcast_route(&self) -> MarketResult<()> {
-        let route_blob = self
-            .api
-            .new_custom_private_route(PrivateSpec {
+        // Allocates and self-imports (required for deliverability).
+        let route_blob = allocate_own_route(
+            &self.api,
+            PrivateSpec {
                 crypto_kinds: vec![CRYPTO_KIND_VLD0],
                 stability: Stability::LowLatency,
                 sequencing: Sequencing::PreferOrdered,
                 ..Default::default()
-            })
-            .await
-            .map_err(|e| MarketError::Network(format!("Failed to create broadcast route: {e}")))?;
+            },
+        )
+        .await?;
 
         let blob_bytes = route_blob.blob.clone();
-
-        // Self-import the route blob so Veilid marks it as deliverable.
-        // Without this, only one of N created routes actually works.
-        // See: https://gitlab.com/nicator/veilid (confirmed by Veilid core team).
-        let _ = self
-            .api
-            .import_remote_private_route(blob_bytes.clone())
-            .map_err(|e| {
-                MarketError::Network(format!("Failed to self-import broadcast route: {e}"))
-            })?;
 
         info!(
             "Created broadcast private route: {} ({} bytes)",

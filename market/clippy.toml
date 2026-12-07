@@ -5,4 +5,11 @@ allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 cognitive-complexity-threshold = 30
 too-many-arguments-threshold = 8
+
+# Route handles are shared node-wide with no refcount; go through
+# src/veilid/peer_routes.rs (import_peer_route / release_own_route).
+disallowed-methods = [
+    { path = "veilid_core::VeilidAPI::import_remote_private_route", reason = "use crate::veilid::peer_routes::import_peer_route (imported handles are shared node-wide)" },
+    { path = "veilid_core::VeilidAPI::release_private_route", reason = "imported routes must never be released; own routes use crate::veilid::peer_routes::release_own_route" },
+]
 type-complexity-threshold = 300

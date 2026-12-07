@@ -10,6 +10,10 @@ use veilid_core::{
 
 use super::bid_announcement::{validate_timestamp, AuctionMessage, MpcRouteEntry, SignedEnvelope};
 use super::dht::{DHTOperations, OwnedDHTRecord};
+use super::peer_routes::{
+    allocate_own_route, import_peer_route, release_own_route, self_import_own_route,
+    send_via_peer_routes,
+};
 use crate::config::{bid_subkeys, mpc_route_hop_count, now_unix};
 use crate::error::{MarketError, MarketResult};
 
@@ -150,27 +154,19 @@ impl MpcRouteManager {
         // Create a private route for receiving MPC traffic.
         // LowLatency: less restrictive relay selection in small devnets
         // (Reliable constrains which nodes can serve as hops).
-        let route_blob = self
-            .api
-            .new_custom_private_route(PrivateSpec {
+        // Allocates and self-imports (required for deliverability).
+        let route_blob = allocate_own_route(
+            &self.api,
+            PrivateSpec {
                 crypto_kinds: vec![CRYPTO_KIND_VLD0],
                 stability: Stability::LowLatency,
                 sequencing: Sequencing::PreferOrdered,
                 ..Default::default()
-            })
-            .await
-            .map_err(|e| MarketError::Network(format!("Failed to create route: {e}")))?;
+            },
+        )
+        .await?;
 
         let route_id = route_blob.route_id.clone();
-        let blob_bytes = route_blob.blob.clone();
-
-        // Self-import the route blob so Veilid marks it as deliverable.
-        // Without this, only one of N created routes actually works.
-        // See: https://gitlab.com/nicator/veilid (confirmed by Veilid core team).
-        let _ = self
-            .api
-            .import_remote_private_route(blob_bytes)
-            .map_err(|e| MarketError::Network(format!("Failed to self-import MPC route: {e}")))?;
 
         info!(
             "Created Veilid route for MPC Party {}: {}",
@@ -207,7 +203,7 @@ impl MpcRouteManager {
     pub async fn reset_routes(&mut self) {
         if let Some(route_id) = self.my_route_id.take() {
             if !self.borrowed_route {
-                let _ = self.api.release_private_route(route_id);
+                let _ = release_own_route(&self.api, route_id);
             }
         }
         self.my_route_blob = None;
@@ -220,9 +216,10 @@ impl MpcRouteManager {
         );
     }
 
-    /// Import each peer's route blob, send `data` via `app_call` for confirmed
-    /// delivery, then release the imported route.  Returns the number of
-    /// successful sends.
+    /// Import each peer's route blob and send `data` via `app_call` for
+    /// confirmed delivery.  Imported handles are shared node-wide (the tunnel
+    /// may be sending on the same id) and are never released; see
+    /// [`crate::veilid::peer_routes`].  Returns the number of successful sends.
     async fn broadcast_via_peer_routes(
         &self,
         data: &[u8],
@@ -239,32 +236,11 @@ impl MpcRouteManager {
                 sequencing: Sequencing::PreferOrdered,
             }))?;
 
-        let mut sent_count = 0;
-        for (node_id, blob) in peer_route_blobs {
-            match self.api.import_remote_private_route(blob.clone()) {
-                Ok(imported_route) => {
-                    match routing_context
-                        .app_call(Target::RouteId(imported_route.clone()), data.to_vec())
-                        .await
-                    {
-                        Ok(_) => {
-                            debug!("Sent {} to peer {}", label, node_id);
-                            sent_count += 1;
-                        }
-                        Err(e) => warn!("Failed to send {} to {}: {}", label, node_id, e),
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(
-                        crate::config::MPC_ROUTE_RELEASE_DELAY_MS,
-                    ))
-                    .await;
-                    let _ = self.api.release_private_route(imported_route);
-                }
-                Err(e) => {
-                    debug!("Failed to import route for {}: {}", node_id, e);
-                }
-            }
-        }
-        Ok(sent_count)
+        let delivered = send_via_peer_routes(&self.api, peer_route_blobs, label, |route_id| {
+            routing_context.app_call(Target::RouteId(route_id), data.to_vec())
+        })
+        .await;
+        Ok(delivered.len())
     }
 
     /// Broadcast this party's route announcement to peers using their
@@ -320,9 +296,7 @@ impl MpcRouteManager {
     ) -> MarketResult<bool> {
         // Remote route import goes through Veilid's LRU cache (not the
         // hop_cache for allocated routes) and is safe to call repeatedly.
-        let imported_route = self
-            .api
-            .import_remote_private_route(route_blob.blob.clone())
+        let imported_route = import_peer_route(&self.api, route_blob.blob.clone())
             .map_err(|e| MarketError::Network(format!("Failed to import remote route: {e}")))?;
 
         let mut routes = self.received_routes.lock().await;
@@ -374,7 +348,7 @@ impl MpcRouteManager {
         let mut count = 0;
         let mut routes = self.received_routes.lock().await;
         for (pubkey, blob) in &snapshot {
-            match self.api.import_remote_private_route(blob.clone()) {
+            match import_peer_route(&self.api, blob.clone()) {
                 Ok(new_route) => {
                     routes.insert(pubkey.clone(), new_route);
                     count += 1;
@@ -443,7 +417,7 @@ impl MpcRouteManager {
         // Release old route (but not if it's borrowed from the coordinator)
         if let Some(old) = self.my_route_id.take() {
             if !self.borrowed_route {
-                let _ = self.api.release_private_route(old);
+                let _ = release_own_route(&self.api, old);
             }
         }
         self.my_route_blob = None;
@@ -667,7 +641,7 @@ impl MpcRouteManager {
 
             // Re-import without releasing (idempotent for remote routes)
             if let Some(blob) = blobs.get(&pubkey) {
-                match self.api.import_remote_private_route(blob.clone()) {
+                match import_peer_route(&self.api, blob.clone()) {
                     Ok(new_route) => {
                         debug!(
                             "Re-imported dead remote route for party {}: {}",
@@ -700,9 +674,7 @@ impl MpcRouteManager {
         party_pubkey: PublicKey,
         blob_bytes: &[u8],
     ) -> MarketResult<bool> {
-        let imported_route = self
-            .api
-            .import_remote_private_route(blob_bytes.to_vec())
+        let imported_route = import_peer_route(&self.api, blob_bytes.to_vec())
             .map_err(|e| MarketError::Network(format!("Failed to import DHT route blob: {e}")))?;
 
         let route_blob = RouteBlob {
@@ -759,20 +731,35 @@ impl MpcRouteManager {
 
     /// Handle dead own routes reported by `VeilidUpdate::RouteChange`.
     ///
-    /// Checks both `dead_routes` and `dead_remote_routes` because Veilid sometimes
-    /// reports a node's own allocated route in `dead_remote_routes` rather
-    /// than `dead_routes` (confirmed by core team on Discord).
-    ///
-    /// If `my_route_id` is in either dead list, clears it so that
-    /// `create_route` will allocate a fresh one.  Returns the new
-    /// `RouteBlob` if a route was recreated (caller should re-broadcast).
+    /// Our own route id can appear in `dead_remote_routes` because own routes
+    /// are self-imported under the same id: that entry only means the
+    /// self-import left the remote cache, so we re-self-import and keep the
+    /// route.  Only a death in `dead_routes` (the allocation itself) clears
+    /// `my_route_id` so that `create_route` allocates a fresh one.  Returns
+    /// the new `RouteBlob` if a route was recreated (caller should
+    /// re-broadcast).
     pub async fn handle_dead_own_route(
         &mut self,
         dead: &[RouteId],
         dead_remote: &[RouteId],
     ) -> Option<RouteBlob> {
         let my_route = self.my_route_id.as_ref()?;
-        if !dead.contains(my_route) && !dead_remote.contains(my_route) {
+        if !dead.contains(my_route) {
+            if dead_remote.contains(my_route) {
+                // Only our *self-import* entry left the remote cache (LRU
+                // eviction or a release of the same id); the allocation is
+                // still alive.  Re-self-import instead of churning the route
+                // and forcing every peer to process a RouteUpdate.
+                if let Some(blob) = &self.my_route_blob {
+                    match self_import_own_route(&self.api, &blob.blob) {
+                        Ok(_) => debug!(
+                            "Own MPC route {} reported in dead_remote_routes; re-self-imported",
+                            my_route
+                        ),
+                        Err(e) => warn!("Failed to re-self-import own MPC route: {}", e),
+                    }
+                }
+            }
             return None;
         }
 
@@ -800,6 +787,36 @@ impl MpcRouteManager {
 
 #[cfg(test)]
 mod snapshot_tests {
+    #[tokio::test]
+    async fn own_route_in_dead_remote_routes_is_not_recreated() {
+        use crate::mocks::make_test_route_id;
+        let veilid = OfflineVeilid::start().await;
+        let mut mgr = MpcRouteManager::new(veilid.api.clone(), 0);
+        let own = make_test_route_id(9);
+        mgr.use_existing_route(own.clone(), vec![1, 2, 3]);
+
+        // Our id in dead_remote_routes only means the self-import entry left
+        // the remote cache: keep the route, announce nothing.
+        assert!(mgr
+            .handle_dead_own_route(&[], std::slice::from_ref(&own))
+            .await
+            .is_none());
+        assert_eq!(
+            mgr.get_my_route_blob().map(|b| b.route_id.clone()),
+            Some(own)
+        );
+
+        // Unrelated deaths are ignored entirely.
+        let other = make_test_route_id(10);
+        assert!(mgr
+            .handle_dead_own_route(std::slice::from_ref(&other), std::slice::from_ref(&other))
+            .await
+            .is_none());
+        assert!(mgr.get_my_route_blob().is_some());
+        drop(mgr);
+        veilid.shutdown().await;
+    }
+
     use super::*;
     use crate::mocks::{make_test_public_key, OfflineVeilid};
 

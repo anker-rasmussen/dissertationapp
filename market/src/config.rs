@@ -129,9 +129,6 @@ pub const MPC_OPEN_RESEND_INTERVAL_SECS: u64 = 5;
 /// Post-accept delay while holding the local connect mutex (ms).
 pub const MPC_POST_ACCEPT_DELAY_MS: u64 = 20;
 
-/// Delay between releasing an imported route (ms).
-pub const MPC_ROUTE_RELEASE_DELAY_MS: u64 = 100;
-
 /// Interval for MPC data flow progress logging.
 pub const MPC_PROGRESS_LOG_INTERVAL_SECS: u64 = 30;
 
