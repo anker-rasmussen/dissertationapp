@@ -2,12 +2,13 @@
 
 use crate::error::{MarketError, MarketResult};
 use crate::traits::DhtStore;
+use crate::veilid::dht::{DhtWatch, ValueChange, WatchHub};
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::RwLock;
-use veilid_core::{PublicKey, RecordKey};
+use veilid_core::{PublicKey, RecordKey, ValueSubkeyRangeSet};
 
 #[derive(Debug, Clone)]
 pub struct MockOwnedRecord {
@@ -81,6 +82,47 @@ struct MockDhtInner {
     record_owners: RwLock<HashMap<String, PublicKey>>,
     /// Whether to simulate failures.
     fail_mode: RwLock<Option<MockDhtFailure>>,
+    /// Each node's watch subscriptions (a Veilid node has its own update stream).
+    watch_hubs: parking_lot::Mutex<HashMap<PublicKey, WatchHub>>,
+}
+
+impl MockDhtInner {
+    fn new() -> Self {
+        Self {
+            storage: RwLock::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+            record_owners: RwLock::new(HashMap::new()),
+            fail_mode: RwLock::new(None),
+            watch_hubs: parking_lot::Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn watch_hub(&self, node: &PublicKey) -> WatchHub {
+        self.watch_hubs
+            .lock()
+            .entry(node.clone())
+            .or_default()
+            .clone()
+    }
+
+    /// Report a write to every other node watching the subkey, as the
+    /// record's storage nodes would. The writer hears nothing back.
+    fn notify_watchers(&self, writer: &PublicKey, key: &RecordKey, subkey: u32, value: &[u8]) {
+        let hubs: Vec<WatchHub> = self
+            .watch_hubs
+            .lock()
+            .iter()
+            .filter(|(node, _)| *node != writer)
+            .map(|(_, hub)| hub.clone())
+            .collect();
+        for hub in hubs {
+            hub.publish(ValueChange {
+                key: key.clone(),
+                subkeys: ValueSubkeyRangeSet::single(subkey),
+                value: Some(value.to_vec()),
+            });
+        }
+    }
 }
 
 /// Mock DHT store for testing.
@@ -109,12 +151,7 @@ pub struct SharedDhtHandle {
 impl SharedDhtHandle {
     pub fn new() -> Self {
         Self {
-            inner: Arc::new(MockDhtInner {
-                storage: RwLock::new(HashMap::new()),
-                next_id: AtomicU64::new(1),
-                record_owners: RwLock::new(HashMap::new()),
-                fail_mode: RwLock::new(None),
-            }),
+            inner: Arc::new(MockDhtInner::new()),
         }
     }
 
@@ -139,12 +176,7 @@ impl MockDht {
     /// For multi-party tests, use `SharedDhtHandle` instead.
     pub fn new() -> Self {
         Self {
-            inner: Arc::new(MockDhtInner {
-                storage: RwLock::new(HashMap::new()),
-                next_id: AtomicU64::new(1),
-                record_owners: RwLock::new(HashMap::new()),
-                fail_mode: RwLock::new(None),
-            }),
+            inner: Arc::new(MockDhtInner::new()),
             node_id: make_test_public_key(0),
         }
     }
@@ -174,6 +206,14 @@ impl MockDht {
 
     pub async fn record_count(&self) -> usize {
         self.inner.storage.read().await.len()
+    }
+
+    /// Simulate this node's Veilid watch on `key` dying (expiry, storage node
+    /// churn). Subscribers get what `DHTOperations::handle_value_change`
+    /// sends once it has re-armed the watch: a re-read request (`value: None`)
+    /// for every watched subkey, since changes in between went unreported.
+    pub fn expire_watch(&self, key: &RecordKey) -> usize {
+        self.inner.watch_hub(&self.node_id).publish_refetch(key)
     }
 }
 
@@ -282,9 +322,11 @@ impl DhtStore for MockDht {
         let record_storage = storage
             .get_mut(&key_str)
             .ok_or_else(|| MarketError::Dht(format!("MockDht: record {key_str} does not exist")))?;
-        record_storage.subkeys.insert(subkey, value);
+        record_storage.subkeys.insert(subkey, value.clone());
         drop(storage);
 
+        self.inner
+            .notify_watchers(&self.node_id, &record.key, subkey, &value);
         Ok(())
     }
 
@@ -297,5 +339,89 @@ impl DhtStore for MockDht {
         self.inner.storage.write().await.remove(&key_str);
         self.inner.record_owners.write().await.remove(&key_str);
         Ok(())
+    }
+
+    async fn watch_subkeys(
+        &self,
+        key: &RecordKey,
+        subkeys: ValueSubkeyRangeSet,
+    ) -> MarketResult<DhtWatch> {
+        if self.should_fail(false).await {
+            return Err(MarketError::Dht("MockDht: simulated watch failure".into()));
+        }
+        // Veilid can only watch a record it can open.
+        if !self.has_record(key).await {
+            return Err(MarketError::Dht(format!(
+                "MockDht: record {key} does not exist"
+            )));
+        }
+        Ok(self
+            .inner
+            .watch_hub(&self.node_id)
+            .subscribe(key, subkeys, None, None))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn two_nodes() -> (MockDht, MockDht, MockOwnedRecord) {
+        let shared = SharedDhtHandle::new();
+        let writer = shared.create_party_view(make_test_public_key(1));
+        let reader = shared.create_party_view(make_test_public_key(2));
+        let record = writer.create_record().await.unwrap();
+        (writer, reader, record)
+    }
+
+    #[tokio::test]
+    async fn watchers_hear_other_nodes_writes_not_their_own() {
+        let (writer, reader, record) = two_nodes().await;
+        let mut theirs = reader
+            .watch_subkeys(&record.key, ValueSubkeyRangeSet::single(1))
+            .await
+            .unwrap();
+        let mut mine = writer
+            .watch_subkeys(&record.key, ValueSubkeyRangeSet::full())
+            .await
+            .unwrap();
+
+        writer
+            .set_subkey(&record, 0, b"unwatched".to_vec())
+            .await
+            .unwrap();
+        writer
+            .set_subkey(&record, 1, b"bid".to_vec())
+            .await
+            .unwrap();
+
+        let change = theirs.try_recv().unwrap();
+        assert_eq!(change.key, record.key);
+        assert_eq!(change.value_for(1), Some(&b"bid"[..]));
+        assert!(theirs.try_recv().is_none(), "subkey 0 is not watched");
+        assert!(mine.try_recv().is_none(), "own writes are not echoed");
+    }
+
+    #[tokio::test]
+    async fn watching_requires_an_existing_record() {
+        let dht = MockDht::new();
+        let missing = make_test_record_key(999);
+        assert!(dht
+            .watch_subkeys(&missing, ValueSubkeyRangeSet::full())
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn expired_watch_asks_for_a_reread() {
+        let (_writer, reader, record) = two_nodes().await;
+        let mut watch = reader
+            .watch_subkeys(&record.key, ValueSubkeyRangeSet::single_range(0, 1))
+            .await
+            .unwrap();
+        assert_eq!(reader.expire_watch(&record.key), 1);
+        let change = watch.try_recv().unwrap();
+        assert!(change.value.is_none());
+        assert_eq!(change.subkeys, ValueSubkeyRangeSet::single_range(0, 1));
     }
 }
