@@ -11,7 +11,7 @@ use market::actions::{
 use market::marketplace::listing::PublicListing;
 
 /// Fallback poll interval while a registry watch is installed.
-const REGISTRY_FALLBACK_POLL: std::time::Duration = std::time::Duration::from_secs(15);
+const REGISTRY_FALLBACK_POLL: std::time::Duration = std::time::Duration::from_secs(10);
 /// Poll interval while no watch is installed (registry key unknown or watch failed).
 const REGISTRY_UNWATCHED_POLL: std::time::Duration = std::time::Duration::from_secs(5);
 
