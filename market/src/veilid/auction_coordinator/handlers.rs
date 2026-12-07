@@ -6,9 +6,15 @@ use veilid_core::{PublicKey, RecordKey, RouteBlob};
 
 use super::{AuctionCoordinator, BufferedMpcSignal};
 use crate::config::{now_unix, subkeys};
-use crate::error::MarketResult;
+use crate::error::{MarketError, MarketResult};
+use crate::traits::DhtStore;
 
-use super::super::bid_announcement::BidAnnouncementRegistry;
+use super::super::bid_announcement::{AuctionMessage, BidAnnouncementRegistry};
+use super::super::dht::{DHTOperations, OwnedDHTRecord};
+use super::super::identity::identity_signer;
+use super::super::key_delivery;
+use super::super::listing_ops::ListingOperations;
+use super::super::mpc_orchestrator::{AuctionPhase, MpcOrchestrator};
 use super::super::registry::RegistryOperations;
 use tokio::sync::Mutex;
 
@@ -151,22 +157,132 @@ impl AuctionCoordinator {
             return Ok(());
         }
 
-        // Delegate state management to AuctionLogic
-        self.logic
-            .process_decryption_transfer(listing_key.clone(), winner.clone(), decryption_hash)
-            .await?;
+        self.accept_sealed_key(listing_key, winner, &decryption_hash)
+            .await
+    }
 
+    /// Accept a seller-authenticated `DecryptionHashTransfer` (fast path or
+    /// recovered from the DHT): if we are the winner, open the HPKE-sealed
+    /// content key and store it.  `sealed_hex` is the transfer's
+    /// `decryption_hash` field, which carries the sealed blob hex-encoded.
+    async fn accept_sealed_key(
+        &self,
+        listing_key: RecordKey,
+        winner: PublicKey,
+        sealed_hex: &str,
+    ) -> MarketResult<()> {
         if winner == self.my_node_id {
+            if self.get_decryption_key(&listing_key).await.is_some() {
+                debug!("Already hold the content key for listing {listing_key}");
+                return Ok(());
+            }
+            let content_key = match self.open_sealed_key(&listing_key, sealed_hex).await {
+                Ok(key) => key,
+                Err(e) => {
+                    warn!("Rejecting sealed content key for listing {listing_key}: {e}");
+                    return Ok(());
+                }
+            };
+            self.logic
+                .process_decryption_transfer(listing_key.clone(), winner, content_key)
+                .await?;
             self.mpc.clear_expected_winner(&listing_key).await;
             self.mpc.cleanup_route_manager(&listing_key).await;
+        } else {
+            debug!("Sealed content key for listing {listing_key} is for {winner}, not us");
         }
         self.mpc
-            .set_auction_phase(
-                &listing_key,
-                super::super::mpc_orchestrator::AuctionPhase::Completed,
-            )
+            .set_auction_phase(&listing_key, AuctionPhase::Completed)
             .await;
         Ok(())
+    }
+
+    /// Open a hex-encoded sealed content key addressed to us.
+    async fn open_sealed_key(
+        &self,
+        listing_key: &RecordKey,
+        sealed_hex: &str,
+    ) -> MarketResult<String> {
+        let sealed = hex::decode(sealed_hex)
+            .map_err(|e| MarketError::Validation(format!("sealed content key is not hex: {e}")))?;
+        let opened = key_delivery::open_content_key(
+            &self.api,
+            listing_key,
+            &self.my_node_id,
+            &self.signing_key,
+            &sealed,
+        )
+        .await?;
+        String::from_utf8(opened)
+            .map_err(|e| MarketError::Validation(format!("content key is not UTF-8: {e}")))
+    }
+
+    /// Winner-side durable path: recover the sealed content key from the
+    /// listing's [`subkeys::SEALED_CONTENT_KEY`] when the app_call never
+    /// arrived (route died, winner was offline).
+    ///
+    /// Polls the DHT a bounded number of times and stops early once the key is
+    /// held.  Returns whether we hold the content key afterwards.
+    pub async fn recover_sealed_key(&self, listing_key: &RecordKey) -> MarketResult<bool> {
+        self.recover_sealed_key_from(
+            &self.dht,
+            listing_key,
+            key_delivery::SEALED_KEY_POLL_ATTEMPTS,
+            key_delivery::SEALED_KEY_POLL_INTERVAL,
+        )
+        .await
+    }
+
+    async fn recover_sealed_key_from<D: DhtStore>(
+        &self,
+        dht: &D,
+        listing_key: &RecordKey,
+        attempts: u32,
+        interval: std::time::Duration,
+    ) -> MarketResult<bool> {
+        let Some(stored) =
+            key_delivery::poll_sealed_transfer(dht, listing_key, attempts, interval, || async {
+                self.get_decryption_key(listing_key).await.is_some()
+            })
+            .await
+        else {
+            return Ok(self.get_decryption_key(listing_key).await.is_some());
+        };
+
+        let (message, signer) = AuctionMessage::from_signed_bytes(&stored)?;
+        let AuctionMessage::DecryptionHashTransfer {
+            listing_key: sealed_for,
+            winner,
+            decryption_hash,
+            ..
+        } = message
+        else {
+            return Err(MarketError::Validation(format!(
+                "listing {listing_key}: sealed-key subkey holds an unexpected message"
+            )));
+        };
+        if sealed_for != *listing_key {
+            return Err(MarketError::Validation(format!(
+                "listing {listing_key}: sealed-key subkey names listing {sealed_for}"
+            )));
+        }
+
+        // Same authentication as the app_call path: the seller's identity
+        // signs the transfer (record ownership alone is not the seller).
+        let listing = ListingOperations::new(dht.clone())
+            .get_listing(listing_key)
+            .await?;
+        let expected = listing.and_then(|l| identity_signer(&l.seller));
+        if expected != Some(signer) {
+            warn!(
+                "Rejecting stored sealed key for listing {listing_key}: not signed by the seller"
+            );
+            return Ok(false);
+        }
+
+        self.accept_sealed_key(sealed_for, winner, &decryption_hash)
+            .await?;
+        Ok(self.get_decryption_key(listing_key).await.is_some())
     }
 
     pub(super) async fn handle_mpc_route_announcement(
@@ -344,7 +460,7 @@ impl AuctionCoordinator {
             );
 
             // The decryption key is stored locally by the seller when they create the listing.
-            // It is never published to the DHT (PublicListing omits it).
+            // It is only ever published HPKE-sealed to the verified winner.
             match self.get_decryption_key(&listing_key).await {
                 Some(dec_key) => {
                     // Detached: sending inline from the update dispatcher
@@ -352,30 +468,20 @@ impl AuctionCoordinator {
                     // awaiting this handler's app_call reply) until both RPC
                     // timeouts fire (~20s per auction).
                     let mpc = Arc::clone(&self.mpc);
+                    let dht = self.dht.clone();
+                    let record = self.owned_listings.lock().await.get(&listing_key).cloned();
                     let listing_key = listing_key.clone();
                     let winner = winner.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = mpc
-                            .send_decryption_hash(&listing_key, &winner, &dec_key)
-                            .await
-                        {
-                            error!("Failed to send decryption key to winner: {}", e);
-                            // Let a later (re-sent) reveal retry delivery.
-                            if let Some(state) = mpc
-                                .pending_verifications()
-                                .lock()
-                                .await
-                                .get_mut(&listing_key)
-                            {
-                                state.verified = None;
-                            }
-                        } else {
-                            mpc.set_auction_phase(
-                                &listing_key,
-                                super::super::mpc_orchestrator::AuctionPhase::Completed,
-                            )
-                            .await;
-                        }
+                        deliver_sealed_key(
+                            &mpc,
+                            &dht,
+                            record.as_ref(),
+                            &listing_key,
+                            &winner,
+                            &dec_key,
+                        )
+                        .await;
                     });
                 }
                 None => {
@@ -491,6 +597,70 @@ impl AuctionCoordinator {
     }
 }
 
+/// Seller side of key delivery for a verified winner.
+///
+/// Seals the content key to the winner, then concurrently publishes the
+/// signed transfer to the listing's sealed-key subkey (durable path) and
+/// sends it over the winner's MPC route (fast path).  If the app_call fails,
+/// the verification is reset so a re-sent reveal retries the fast path; the
+/// auction completes once either path succeeded.
+async fn deliver_sealed_key(
+    mpc: &MpcOrchestrator,
+    dht: &DHTOperations,
+    record: Option<&OwnedDHTRecord>,
+    listing_key: &RecordKey,
+    winner: &PublicKey,
+    content_key: &str,
+) {
+    let transfer = match mpc
+        .sealed_key_transfer(listing_key, winner, content_key)
+        .await
+    {
+        Ok(transfer) => transfer,
+        Err(e) => {
+            error!("Failed to seal content key for listing {listing_key}: {e}");
+            reset_verification(mpc, listing_key).await;
+            return;
+        }
+    };
+
+    let publish = async {
+        let record = record.ok_or_else(|| {
+            MarketError::NotFound(format!("owned record for listing {listing_key}"))
+        })?;
+        dht.set_value_at_subkey(record, subkeys::SEALED_CONTENT_KEY, transfer.clone())
+            .await
+    };
+    let (published, sent) = tokio::join!(
+        publish,
+        mpc.send_decryption_hash(listing_key, winner, transfer.clone())
+    );
+
+    if let Err(e) = &published {
+        warn!("Failed to publish sealed content key for listing {listing_key}: {e}");
+    }
+    if let Err(e) = &sent {
+        error!("Failed to send sealed content key to winner {winner}: {e}");
+        // Let a later (re-sent) reveal retry the fast path.
+        reset_verification(mpc, listing_key).await;
+    }
+    if published.is_ok() || sent.is_ok() {
+        mpc.set_auction_phase(listing_key, AuctionPhase::Completed)
+            .await;
+    }
+}
+
+async fn reset_verification(mpc: &MpcOrchestrator, listing_key: &RecordKey) {
+    if let Some(state) = mpc
+        .pending_verifications()
+        .lock()
+        .await
+        .get_mut(listing_key)
+    {
+        state.verified = None;
+    }
+}
+
 /// Register every buffered SellerRegistration, if the master registry key is
 /// known. Entries stay buffered otherwise.
 async fn drain_pending_seller_registrations(
@@ -527,6 +697,175 @@ mod tests {
     use crate::veilid::bid_storage::BidStorage;
     use crate::veilid::dht::DHTOperations;
     use tokio_util::sync::CancellationToken;
+
+    mod sealed_key {
+        use super::*;
+        use crate::marketplace::Listing;
+        use crate::mocks::MockDht;
+        use crate::veilid::identity::identity_public_key;
+        use ed25519_dalek::SigningKey;
+        use std::time::Duration;
+
+        const POLL: Duration = Duration::from_millis(1);
+
+        fn identity_coordinator(veilid: &OfflineVeilid) -> AuctionCoordinator {
+            let sk = SigningKey::generate(&mut rand::thread_rng());
+            AuctionCoordinator::new(
+                veilid.api.clone(),
+                DHTOperations::new(veilid.api.clone()),
+                identity_public_key(&sk),
+                sk,
+                BidStorage::new(),
+                0,
+                "unit-test-network",
+                CancellationToken::new(),
+            )
+        }
+
+        /// A listing record owned by `seller` on a mock DHT.
+        async fn mock_listing(
+            dht: &MockDht,
+            seller: &PublicKey,
+        ) -> (<MockDht as DhtStore>::OwnedRecord, RecordKey) {
+            let record = dht.create_record().await.unwrap();
+            let key = MockDht::record_key(&record);
+            let listing = Listing::builder()
+                .key(key.clone())
+                .seller(seller.clone())
+                .title("sealed")
+                .encrypted_content(vec![1], [0; 12], "c0ffee".into())
+                .reserve_price(1)
+                .auction_duration(60)
+                .build()
+                .unwrap();
+            ListingOperations::new(dht.clone())
+                .update_listing(&record, &listing)
+                .await
+                .unwrap();
+            (record, key)
+        }
+
+        #[tokio::test]
+        async fn winner_recovers_sealed_key_from_dht_and_others_cannot() {
+            let veilid = OfflineVeilid::start().await;
+            let seller = identity_coordinator(&veilid);
+            let winner = identity_coordinator(&veilid);
+            let loser = identity_coordinator(&veilid);
+            let dht = MockDht::new();
+            let (record, listing) = mock_listing(&dht, &seller.my_node_id).await;
+
+            let transfer = seller
+                .mpc
+                .sealed_key_transfer(&listing, &winner.my_node_id, "c0ffee")
+                .await
+                .unwrap();
+            dht.set_subkey(&record, subkeys::SEALED_CONTENT_KEY, transfer)
+                .await
+                .unwrap();
+
+            assert!(winner
+                .recover_sealed_key_from(&dht, &listing, 2, POLL)
+                .await
+                .unwrap());
+            assert_eq!(
+                winner.get_decryption_key(&listing).await.as_deref(),
+                Some("c0ffee")
+            );
+            assert!(!loser
+                .recover_sealed_key_from(&dht, &listing, 2, POLL)
+                .await
+                .unwrap());
+            assert!(loser.get_decryption_key(&listing).await.is_none());
+            drop((seller, winner, loser));
+            veilid.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn stored_transfer_not_signed_by_seller_is_rejected() {
+            let veilid = OfflineVeilid::start().await;
+            let seller = identity_coordinator(&veilid);
+            let attacker = identity_coordinator(&veilid);
+            let winner = identity_coordinator(&veilid);
+            let dht = MockDht::new();
+            let (record, listing) = mock_listing(&dht, &seller.my_node_id).await;
+
+            // Correctly sealed to the winner, but signed by someone else.
+            let forged = attacker
+                .mpc
+                .sealed_key_transfer(&listing, &winner.my_node_id, "bad")
+                .await
+                .unwrap();
+            dht.set_subkey(&record, subkeys::SEALED_CONTENT_KEY, forged)
+                .await
+                .unwrap();
+
+            assert!(!winner
+                .recover_sealed_key_from(&dht, &listing, 2, POLL)
+                .await
+                .unwrap());
+            assert!(winner.get_decryption_key(&listing).await.is_none());
+            drop((seller, attacker, winner));
+            veilid.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn recovery_gives_up_when_nothing_was_published() {
+            let veilid = OfflineVeilid::start().await;
+            let seller = identity_coordinator(&veilid);
+            let winner = identity_coordinator(&veilid);
+            let dht = MockDht::new();
+            let (_, listing) = mock_listing(&dht, &seller.my_node_id).await;
+
+            assert!(!winner
+                .recover_sealed_key_from(&dht, &listing, 3, POLL)
+                .await
+                .unwrap());
+            drop((seller, winner));
+            veilid.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn fast_path_blob_opens_only_for_its_recipient() {
+            let veilid = OfflineVeilid::start().await;
+            let winner = identity_coordinator(&veilid);
+            let other = identity_coordinator(&veilid);
+            let listing = make_test_record_key(9);
+            let sealed = key_delivery::seal_content_key(
+                &veilid.api,
+                &listing,
+                &winner.my_node_id,
+                b"c0ffee",
+            )
+            .await
+            .unwrap();
+            let sealed_hex = hex::encode(sealed);
+
+            // A transfer re-addressed to another node does not open for it.
+            other
+                .accept_sealed_key(listing.clone(), other.my_node_id.clone(), &sealed_hex)
+                .await
+                .unwrap();
+            assert!(other.get_decryption_key(&listing).await.is_none());
+
+            // Malformed payloads are rejected without storing anything.
+            winner
+                .accept_sealed_key(listing.clone(), winner.my_node_id.clone(), "not hex")
+                .await
+                .unwrap();
+            assert!(winner.get_decryption_key(&listing).await.is_none());
+
+            winner
+                .accept_sealed_key(listing.clone(), winner.my_node_id.clone(), &sealed_hex)
+                .await
+                .unwrap();
+            assert_eq!(
+                winner.get_decryption_key(&listing).await.as_deref(),
+                Some("c0ffee")
+            );
+            drop((winner, other));
+            veilid.shutdown().await;
+        }
+    }
 
     pub(in crate::veilid::auction_coordinator) fn offline_coordinator(
         veilid: &OfflineVeilid,

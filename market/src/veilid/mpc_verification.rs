@@ -5,6 +5,7 @@ use tracing::{debug, error, info, warn};
 use veilid_core::{PublicKey, RecordKey};
 
 use super::bid_announcement::AuctionMessage;
+use super::key_delivery;
 use super::listing_ops::ListingOperations;
 use super::mpc_execution::MpcResultContract;
 use super::mpc_orchestrator::{AuctionPhase, MpcOrchestrator};
@@ -281,7 +282,32 @@ impl MpcOrchestrator {
         .await
     }
 
-    /// Send decryption hash to auction winner via their MPC route.
+    /// Build the signed `DecryptionHashTransfer` for a verified winner.
+    ///
+    /// The content key is HPKE-sealed to the winner's identity (see
+    /// [`key_delivery`]) and carried hex-encoded in `decryption_hash`; the
+    /// same signed bytes go out over the app_call fast path and into the
+    /// listing's sealed-key subkey.
+    pub(crate) async fn sealed_key_transfer(
+        &self,
+        listing_key: &RecordKey,
+        winner: &PublicKey,
+        content_key: &str,
+    ) -> MarketResult<Vec<u8>> {
+        let sealed =
+            key_delivery::seal_content_key(&self.api, listing_key, winner, content_key.as_bytes())
+                .await?;
+        AuctionMessage::decryption_hash_transfer(
+            listing_key.clone(),
+            winner.clone(),
+            hex::encode(sealed),
+            now_unix(),
+        )
+        .to_signed_bytes(&self.signing_key)
+    }
+
+    /// Send a signed sealed-key transfer (from [`Self::sealed_key_transfer`])
+    /// to the auction winner via their MPC route.
     ///
     /// Uses the same retry loop as `send_winner_challenge` since if the route
     /// dies between challenge and key delivery the winner would prove they
@@ -290,26 +316,17 @@ impl MpcOrchestrator {
         &self,
         listing_key: &RecordKey,
         winner: &PublicKey,
-        decryption_hash: &str,
+        signed_transfer: Vec<u8>,
     ) -> MarketResult<()> {
         info!(
-            "Sending decryption hash to winner {} for listing {}",
+            "Sending sealed content key to winner {} for listing {}",
             winner, listing_key
         );
-
-        let message = AuctionMessage::decryption_hash_transfer(
-            listing_key.clone(),
-            winner.clone(),
-            decryption_hash.to_string(),
-            now_unix(),
-        );
-
-        let data = message.to_signed_bytes(&self.signing_key)?;
 
         self.send_via_mpc_route(
             listing_key,
             winner,
-            data,
+            signed_transfer,
             std::time::Duration::from_secs(crate::config::WINNER_REVEAL_TIMEOUT_SECS),
             "DecryptionHashTransfer",
         )
