@@ -243,6 +243,7 @@ impl VeilidNode {
 
         // Our node identity is the market signing key (see identity.rs).
         let (public_keys, secret_keys) = super::identity::node_identity_keys(&self.identity);
+        network_config.max_connections = crate::config::VEILID_MAX_CONNECTIONS;
         network_config.routing_table.public_keys = public_keys;
         network_config.routing_table.secret_keys = secret_keys;
 

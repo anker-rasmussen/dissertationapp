@@ -33,17 +33,39 @@ pub enum MarketError {
 
     #[error("Operation timed out: {0}")]
     Timeout(String),
+
+    /// A Veilid API failure, preserved so callers can classify it.
+    #[error(transparent)]
+    Veilid(#[from] veilid_core::VeilidAPIError),
+}
+
+impl MarketError {
+    /// Whether retrying the same operation unchanged may succeed.
+    ///
+    /// True for Veilid `TryAgain`, `Timeout` and `NoConnection`, and for
+    /// [`MarketError::Timeout`].
+    pub const fn is_transient(&self) -> bool {
+        use veilid_core::VeilidAPIError as E;
+        matches!(
+            self,
+            Self::Timeout(_)
+                | Self::Veilid(E::TryAgain { .. } | E::Timeout | E::NoConnection { .. })
+        )
+    }
+
+    /// Whether the target route is no longer valid and must be re-imported
+    /// (Veilid `InvalidTarget`).
+    pub const fn is_route_invalid(&self) -> bool {
+        matches!(
+            self,
+            Self::Veilid(veilid_core::VeilidAPIError::InvalidTarget { .. })
+        )
+    }
 }
 
 impl From<bincode::Error> for MarketError {
     fn from(e: bincode::Error) -> Self {
         Self::Serialization(format!("Bincode error: {e}"))
-    }
-}
-
-impl From<veilid_core::VeilidAPIError> for MarketError {
-    fn from(e: veilid_core::VeilidAPIError) -> Self {
-        Self::Network(format!("{e}"))
     }
 }
 
@@ -72,6 +94,41 @@ mod tests {
         let err = MarketError::Validation("Invalid bid amount".to_string());
         let display = format!("{err}");
         assert_eq!(display, "Validation failed: Invalid bid amount");
+    }
+
+    fn veilid(e: veilid_core::VeilidAPIError) -> MarketError {
+        e.into()
+    }
+
+    #[test]
+    fn transient_classification() {
+        use veilid_core::VeilidAPIError as E;
+        assert!(veilid(E::try_again("busy")).is_transient());
+        assert!(veilid(E::Timeout).is_transient());
+        assert!(veilid(E::no_connection("down")).is_transient());
+        assert!(MarketError::Timeout("slow".into()).is_transient());
+        assert!(!veilid(E::invalid_target("gone")).is_transient());
+        assert!(!veilid(E::Shutdown).is_transient());
+        assert!(!MarketError::Network("x".into()).is_transient());
+    }
+
+    #[test]
+    fn route_invalid_classification() {
+        use veilid_core::VeilidAPIError as E;
+        assert!(veilid(E::invalid_target("gone")).is_route_invalid());
+        assert!(!veilid(E::try_again("busy")).is_route_invalid());
+        assert!(!veilid(E::Timeout).is_route_invalid());
+        assert!(!MarketError::Network("x".into()).is_route_invalid());
+    }
+
+    #[test]
+    fn veilid_error_is_preserved_and_displayed_transparently() {
+        let err = veilid(veilid_core::VeilidAPIError::Shutdown);
+        assert!(matches!(
+            err,
+            MarketError::Veilid(veilid_core::VeilidAPIError::Shutdown)
+        ));
+        assert_eq!(err.to_string(), "Shutdown");
     }
 
     #[test]

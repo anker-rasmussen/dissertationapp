@@ -7,6 +7,8 @@
 
 mod incoming;
 mod outgoing;
+mod reorder;
+mod stats;
 
 use bincode::Options;
 use ed25519_dalek::SigningKey;
@@ -14,11 +16,17 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, Mutex, Notify};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, trace, warn, Instrument};
 use veilid_core::{PublicKey, RouteId, Target, VeilidAPI};
+
+use super::routing::{Backoff, RoutingContexts};
+
+use reorder::{InboundChunk, Reorder, ReorderBuffer};
+use stats::{micros, TunnelStats, SLOW_THRESHOLD, TARGET};
 
 /// Maximum entries in the traffic ring buffer.
 const TRAFFIC_LOG_CAP: usize = 100;
@@ -128,15 +136,6 @@ pub struct MpcTunnelProxy {
 /// distinguishes these concurrent connections.
 pub(super) type SessionKey = (usize, u64);
 
-/// Per-stream reorder buffer for incoming Data messages.
-///
-/// **Gap detection**: If the buffer accumulates more than `MAX_BUFFER_GAP`
-/// entries, we assume the missing messages were permanently lost and skip ahead.
-struct ReorderBuffer {
-    next_seq: u64,
-    buffer: std::collections::BTreeMap<u64, Vec<u8>>,
-}
-
 /// Maximum number of out-of-order messages to buffer before assuming a
 /// permanent gap (lost messages from a dead route) and force-flushing.
 const MAX_REORDER_BUFFER_GAP: usize = 32;
@@ -154,6 +153,8 @@ pub(super) const SESSION_WRITER_CHANNEL_CAP: usize = 256;
 
 pub(super) struct MpcTunnelProxyInner {
     pub(super) api: VeilidAPI,
+    /// Shared routing contexts; the data path uses [`RoutingContexts::mpc`].
+    pub(super) routing: RoutingContexts,
     pub(super) party_id: usize,
     /// Session identifier (listing key string) for MPC envelope tagging.
     pub(super) session_id: String,
@@ -172,9 +173,9 @@ pub(super) struct MpcTunnelProxyInner {
     /// dedicated writer task that owns the `OwnedWriteHalf` and performs the
     /// blocking `write_all`.  This keeps a slow/stalled local TCP write from
     /// holding the global `sessions` lock and starving every other stream.
-    pub(super) sessions: Mutex<HashMap<SessionKey, mpsc::Sender<Vec<u8>>>>,
+    sessions: Mutex<HashMap<SessionKey, mpsc::Sender<InboundChunk>>>,
     /// Buffer for data received before Open message (race condition).
-    pub(super) pending_data: Mutex<HashMap<SessionKey, Vec<(u64, Vec<u8>)>>>,
+    pending_data: Mutex<HashMap<SessionKey, Vec<InboundChunk>>>,
     /// Per-stream send sequence counters: (target_party, stream_id) → next seq.
     pub(super) send_seqs: Mutex<HashMap<(usize, u64), u64>>,
     /// Per-session receive reorder state.
@@ -212,11 +213,25 @@ pub(super) struct MpcTunnelProxyInner {
     pub(super) app_calls_sent: AtomicU64,
     /// Count of `app_call`s received (top of `process_call`, before dispatch).
     pub(super) app_calls_recv: AtomicU64,
+    /// Per-peer chunk telemetry, summarized on [`MpcTunnelProxy::cleanup`].
+    stats: Arc<TunnelStats>,
+}
+
+/// Telemetry identity of one Data chunk handed to [`MpcTunnelProxy::send_data_chunk`].
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ChunkMeta {
+    pub stream_id: u64,
+    pub seq: u64,
+    pub bytes: usize,
+    /// When the chunk was read off the local MP-SPDZ socket.
+    pub enqueued: Instant,
 }
 
 /// Configuration for constructing an [`MpcTunnelProxy`].
 pub struct MpcTunnelConfig {
     pub api: VeilidAPI,
+    /// Routing contexts shared with the orchestrator and route managers.
+    pub routing: RoutingContexts,
     pub party_id: usize,
     /// Session identifier (listing key string) that tags every outgoing
     /// [`MpcEnvelope`] so the receiver can route to the correct tunnel.
@@ -249,6 +264,12 @@ impl MpcTunnelProxy {
             .iter()
             .map(|(&pid, &key)| (key, pid))
             .collect();
+        let stats = Arc::new(TunnelStats::new(
+            signer_to_party
+                .values()
+                .copied()
+                .filter(|&pid| pid != config.party_id),
+        ));
 
         info!(
             "MPC TunnelProxy for Party {} session {}: base port {} (offset {}, slot {}), {} peers, live_routes={}",
@@ -259,6 +280,7 @@ impl MpcTunnelProxy {
         Self {
             inner: Arc::new(MpcTunnelProxyInner {
                 api: config.api,
+                routing: config.routing,
                 party_id: config.party_id,
                 session_id: config.session_id,
                 party_routes: Mutex::new(config.party_routes),
@@ -286,6 +308,7 @@ impl MpcTunnelProxy {
                 traffic_log: Mutex::new(std::collections::VecDeque::with_capacity(TRAFFIC_LOG_CAP)),
                 app_calls_sent: AtomicU64::new(0),
                 app_calls_recv: AtomicU64::new(0),
+                stats,
             }),
         }
     }
@@ -527,6 +550,9 @@ impl MpcTunnelProxy {
 
     /// Cleanup resources: signal shutdown and clear active sessions.
     pub fn cleanup(&self) {
+        self.inner
+            .stats
+            .emit_summary(&self.inner.session_id, self.inner.party_id);
         info!(
             "Cleaning up MPC tunnel proxy for Party {}",
             self.inner.party_id
@@ -660,26 +686,43 @@ impl MpcTunnelProxy {
     /// sender (e.g. when a session is removed from `sessions` on Close or
     /// cleanup) closes the channel; the task drains whatever is already
     /// queued and then exits once `recv()` returns `None`.
-    #[allow(clippy::unused_self)] // method on MpcTunnelProxy for call-site symmetry with other session helpers
-    pub(super) fn spawn_session_writer(
+    fn spawn_session_writer(
         &self,
         session_key: SessionKey,
         mut wr: tokio::net::tcp::OwnedWriteHalf,
-    ) -> mpsc::Sender<Vec<u8>> {
-        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(SESSION_WRITER_CHANNEL_CAP);
+    ) -> mpsc::Sender<InboundChunk> {
+        let (tx, mut rx) = mpsc::channel::<InboundChunk>(SESSION_WRITER_CHANNEL_CAP);
+        let stats = Arc::clone(&self.inner.stats);
         tokio::spawn(async move {
-            while let Some(payload) = rx.recv().await {
-                if let Err(e) = wr.write_all(&payload).await {
+            let (peer, stream) = session_key;
+            while let Some(chunk) = rx.recv().await {
+                let write_start = Instant::now();
+                if let Err(e) = wr.write_all(&chunk.payload).await {
                     error!(
                         "Session writer ({}, {}): TCP write error: {} - stopping",
-                        session_key.0, session_key.1, e
+                        peer, stream, e
                     );
                     break;
                 }
+                let delivered = chunk.arrived.elapsed();
+                if let Some(s) = stats.peer(peer) {
+                    s.record_delivered(delivered);
+                }
+                trace!(
+                    target: TARGET,
+                    peer,
+                    stream,
+                    seq = chunk.seq,
+                    bytes = chunk.payload.len(),
+                    queued_us = micros(write_start.saturating_duration_since(chunk.arrived)),
+                    write_us = micros(write_start.elapsed()),
+                    deliver_us = micros(delivered),
+                    "chunk written"
+                );
             }
             debug!(
                 "Session writer ({}, {}) exiting (channel closed)",
-                session_key.0, session_key.1
+                peer, stream
             );
         });
         tx
@@ -714,7 +757,7 @@ impl MpcTunnelProxy {
         lock.lock_owned().await
     }
 
-    /// Enqueue reorder-ready payloads onto the session's writer channel.
+    /// Enqueue reorder-ready chunks onto the session's writer channel.
     ///
     /// `bytes_recv` accounting and the traffic log are updated here, at
     /// enqueue time, so the semantics match the previous synchronous-write
@@ -722,13 +765,13 @@ impl MpcTunnelProxy {
     /// per-session writer task, so this never blocks on a slow/stalled
     /// local TCP write — only the sending session's channel can apply
     /// backpressure, not the global `sessions` lock.
-    pub(super) async fn enqueue_ordered_payloads(
+    async fn enqueue_ordered_payloads(
         &self,
         session_key: SessionKey,
         source_party_id: usize,
-        payloads: Vec<Vec<u8>>,
+        chunks: Vec<InboundChunk>,
     ) {
-        if payloads.is_empty() {
+        if chunks.is_empty() {
             return;
         }
         let sender = {
@@ -740,17 +783,18 @@ impl MpcTunnelProxy {
                 "Enqueue: no writer for session ({}, {}), dropping {} payload(s)",
                 session_key.0,
                 session_key.1,
-                payloads.len()
+                chunks.len()
             );
             return;
         };
-        for payload in payloads {
+        for chunk in chunks {
+            let len = chunk.payload.len();
             self.inner
                 .bytes_recv
-                .fetch_add(payload.len() as u64, Ordering::Relaxed);
-            self.log_traffic(TrafficDir::Recv, source_party_id, &payload, payload.len())
+                .fetch_add(len as u64, Ordering::Relaxed);
+            self.log_traffic(TrafficDir::Recv, source_party_id, &chunk.payload, len)
                 .await;
-            if sender.send(payload).await.is_err() {
+            if sender.send(chunk).await.is_err() {
                 warn!(
                     "Enqueue: session ({}, {}) writer task no longer running, dropping remaining payload(s)",
                     session_key.0, session_key.1
@@ -760,11 +804,71 @@ impl MpcTunnelProxy {
         }
     }
 
-    /// Send data to a peer using `app_call` (request/response) for confirmed
-    /// delivery.  Retries with exponential backoff on failure.
+    /// Record that a Data chunk for `target_pid` was read off local TCP at
+    /// `at`: feeds the per-peer send-idle tracking.
+    pub(super) fn note_chunk_enqueued(&self, target_pid: usize, chunk: &ChunkMeta) {
+        let Some(peer) = self.inner.stats.peer(target_pid) else {
+            return;
+        };
+        let idle = peer.record_enqueue(self.inner.stats.offset_us(chunk.enqueued));
+        trace!(
+            target: TARGET,
+            peer = target_pid,
+            stream = chunk.stream_id,
+            seq = chunk.seq,
+            bytes = chunk.bytes,
+            idle_us = idle.map(micros),
+            "chunk enqueued"
+        );
+        if let Some(idle) = idle.filter(|d| *d >= SLOW_THRESHOLD) {
+            debug!(
+                target: TARGET,
+                peer = target_pid,
+                stream = chunk.stream_id,
+                seq = chunk.seq,
+                idle_ms = micros(idle) / 1000,
+                "send idle gap"
+            );
+        }
+    }
+
+    /// Send a control message to a peer using `app_call` (request/response)
+    /// for confirmed delivery.  Retries with exponential backoff on failure.
     ///
     /// Returns `Ok(())` on confirmed delivery, or `Err(MarketError::Network(…))`
     /// after all retries are exhausted.
+    pub(super) async fn send_reliable(
+        &self,
+        target_pid: usize,
+        data: Vec<u8>,
+        label: &str,
+    ) -> Result<(), MarketError> {
+        self.send_with_retries(target_pid, data, label, None).await
+    }
+
+    /// [`Self::send_reliable`] for a Data chunk: runs inside a `chunk` span
+    /// (peer, stream, seq, bytes) and feeds the per-peer telemetry.
+    pub(super) async fn send_data_chunk(
+        &self,
+        target_pid: usize,
+        data: Vec<u8>,
+        chunk: ChunkMeta,
+    ) -> Result<(), MarketError> {
+        let span = tracing::debug_span!(
+            target: TARGET,
+            "chunk",
+            peer = target_pid,
+            stream = chunk.stream_id,
+            seq = chunk.seq,
+            bytes = chunk.bytes,
+        );
+        self.send_with_retries(target_pid, data, "Data", Some(chunk))
+            .instrument(span)
+            .await
+    }
+
+    /// Shared retry loop behind [`Self::send_reliable`] and
+    /// [`Self::send_data_chunk`].
     ///
     /// Takes ownership of `data` rather than borrowing it.  `app_call`
     /// consumes its `Vec<u8>` argument unconditionally (even on failure, the
@@ -772,29 +876,36 @@ impl MpcTunnelProxy {
     /// payload until we know no further attempt will be made.  We therefore
     /// clone for every attempt except the last one we're allowed to make,
     /// which moves the buffer directly instead of cloning it needlessly.
-    pub(super) async fn send_reliable(
+    #[allow(clippy::too_many_lines)]
+    async fn send_with_retries(
         &self,
         target_pid: usize,
         data: Vec<u8>,
         label: &str,
+        chunk: Option<ChunkMeta>,
     ) -> Result<(), MarketError> {
-        let send_start = std::time::Instant::now();
-        let mut backoff_ms = 50u64;
+        let send_start = Instant::now();
+        let peer_stats = chunk.and_then(|_| self.inner.stats.peer(target_pid));
+        let mut backoff = Backoff::for_sends();
         let mut data = Some(data);
         for attempt in 0u32..MAX_SEND_RETRIES {
-            let ctx = match self.inner.api.routing_context() {
+            let ctx = match self.inner.routing.mpc() {
                 Ok(c) => c,
                 Err(e) => {
                     warn!("{label} attempt {attempt}: no routing context: {e}");
-                    tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
-                    backoff_ms = (backoff_ms * 2).min(1000);
+                    if let Some(s) = peer_stats {
+                        s.record_retry();
+                    }
+                    tokio::time::sleep(backoff.next_delay()).await;
                     continue;
                 }
             };
             let Some(route) = self.get_party_route(target_pid).await else {
                 warn!("{label} attempt {attempt}: no route for Party {target_pid}");
-                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
-                backoff_ms = (backoff_ms * 2).min(1000);
+                if let Some(s) = peer_stats {
+                    s.record_retry();
+                }
+                tokio::time::sleep(backoff.next_delay()).await;
                 continue;
             };
 
@@ -808,29 +919,111 @@ impl MpcTunnelProxy {
                 data.clone().unwrap_or_default()
             };
 
-            match ctx.app_call(Target::RouteId(route), payload).await {
-                Ok(reply) => {
-                    // ACK = [0x01], NACK = [0x00] (tunnel not ready)
-                    if reply.first() == Some(&0x01) {
-                        self.inner.app_calls_sent.fetch_add(1, Ordering::Relaxed);
-                        debug!(
-                            "{label}: delivered in {:?} ({attempt} retries)",
-                            send_start.elapsed()
-                        );
-                        return Ok(());
-                    }
-                    // NACK: peer's tunnel proxy not ready yet; retry
-                    debug!("{label} attempt {attempt}: NACK from Party {target_pid} - retrying");
-                    tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
-                    backoff_ms = (backoff_ms * 2).min(1000);
+            let call_start = Instant::now();
+            trace!(target: TARGET, attempt, "app_call start");
+            let result = ctx.app_call(Target::RouteId(route), payload).await;
+            let rtt = call_start.elapsed();
+
+            // ACK = [0x01], NACK = [0x00] (tunnel not ready)
+            let failure = match result {
+                Ok(reply) if reply.first() == Some(&0x01) => None,
+                Ok(_) => Some(("nack", None)),
+                Err(e) => Some((stats::api_error_kind(&e), Some(e))),
+            };
+            if rtt >= SLOW_THRESHOLD {
+                let outcome = failure.as_ref().map_or("ack", |(kind, _)| *kind);
+                if let Some(s) = peer_stats {
+                    s.record_slow_call();
                 }
-                Err(e) => {
-                    debug!("{label} attempt {attempt}: app_call failed: {e} - reimporting route");
-                    self.reimport_party_route(target_pid).await;
-                    tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
-                    backoff_ms = (backoff_ms * 2).min(1000);
+                if let Some(c) = chunk {
+                    warn!(
+                        target: TARGET,
+                        peer = target_pid,
+                        stream = c.stream_id,
+                        seq = c.seq,
+                        bytes = c.bytes,
+                        attempt,
+                        rtt_ms = micros(rtt) / 1000,
+                        outcome,
+                        "slow app_call"
+                    );
+                } else {
+                    warn!(
+                        target: TARGET,
+                        peer = target_pid,
+                        what = label,
+                        attempt,
+                        rtt_ms = micros(rtt) / 1000,
+                        outcome,
+                        "slow app_call"
+                    );
                 }
             }
+
+            let Some((kind, error)) = failure else {
+                self.inner.app_calls_sent.fetch_add(1, Ordering::Relaxed);
+                if let Some(c) = chunk {
+                    let total = c.enqueued.elapsed();
+                    if let Some(s) = peer_stats {
+                        s.record_ack(c.bytes, rtt, total);
+                    }
+                    debug!(
+                        target: TARGET,
+                        attempt,
+                        rtt_us = micros(rtt),
+                        queued_us = micros(send_start.saturating_duration_since(c.enqueued)),
+                        total_us = micros(total),
+                        "chunk acked"
+                    );
+                } else {
+                    debug!(
+                        "{label}: delivered in {:?} ({attempt} retries)",
+                        send_start.elapsed()
+                    );
+                }
+                return Ok(());
+            };
+
+            let delay = backoff.next_delay();
+            if let Some(s) = peer_stats {
+                s.record_retry();
+            }
+            if chunk.is_some() {
+                debug!(
+                    target: TARGET,
+                    attempt,
+                    error_kind = kind,
+                    error = error.as_ref().map(tracing::field::display),
+                    rtt_us = micros(rtt),
+                    backoff_ms = micros(delay) / 1000,
+                    "app_call failed"
+                );
+            }
+            match error {
+                // NACK: peer's tunnel proxy not ready yet; retry
+                None => {
+                    debug!("{label} attempt {attempt}: NACK from Party {target_pid} - retrying");
+                }
+                Some(e) => {
+                    let e = MarketError::from(e);
+                    if e.is_route_invalid() {
+                        debug!("{label} attempt {attempt}: {e} - reimporting route");
+                        self.reimport_party_route(target_pid).await;
+                    } else if e.is_transient() {
+                        debug!("{label} attempt {attempt}: transient failure: {e} - retrying");
+                    } else {
+                        if let Some(s) = peer_stats {
+                            s.record_failed_chunk();
+                        }
+                        error!("{label}: non-retryable failure: {e}");
+                        return Err(e);
+                    }
+                }
+            }
+            tokio::time::sleep(delay).await;
+        }
+        if let Some(s) = peer_stats {
+            s.record_failed_chunk();
         }
         error!(
             "{label}: gave up after {MAX_SEND_RETRIES} retries ({:?} elapsed)",
@@ -841,79 +1034,105 @@ impl MpcTunnelProxy {
         )))
     }
 
-    /// Deliver a Data payload through the reorder buffer.
+    /// Deliver a Data chunk through its stream's reorder buffer.
     ///
-    /// Returns payloads that are ready to write to TCP in order.
-    pub(super) async fn deliver_ordered(
+    /// Returns the chunks that are ready to write to TCP, in seq order.
+    async fn deliver_ordered(
         &self,
         session_key: SessionKey,
-        seq: u64,
-        payload: Vec<u8>,
-    ) -> Vec<Vec<u8>> {
-        let mut state = self.inner.recv_state.lock().await;
-        let buf = state.entry(session_key).or_insert_with(|| ReorderBuffer {
-            next_seq: 0,
-            buffer: std::collections::BTreeMap::new(),
-        });
+        chunk: InboundChunk,
+    ) -> Vec<InboundChunk> {
+        let (peer, stream) = session_key;
+        let seq = chunk.seq;
+        let outcome = self
+            .inner
+            .recv_state
+            .lock()
+            .await
+            .entry(session_key)
+            .or_default()
+            .push(chunk, MAX_REORDER_BUFFER_GAP);
+        let peer_stats = self.inner.stats.peer(peer);
 
-        let result = match seq.cmp(&buf.next_seq) {
-            std::cmp::Ordering::Equal => {
-                // In order: deliver immediately plus any consecutive buffered
-                let mut result = vec![payload];
-                buf.next_seq += 1;
-                while let Some(p) = buf.buffer.remove(&buf.next_seq) {
-                    result.push(p);
-                    buf.next_seq += 1;
+        match outcome {
+            Reorder::Ready { chunks, closed_gap } => {
+                if let Some(gap) = closed_gap {
+                    if let Some(s) = peer_stats {
+                        s.record_gap_closed(gap.wait);
+                    }
+                    if gap.wait >= SLOW_THRESHOLD {
+                        warn!(
+                            target: TARGET,
+                            peer,
+                            stream,
+                            missing_seq = seq,
+                            highest_buffered = gap.highest_buffered,
+                            released = chunks.len(),
+                            wait_ms = micros(gap.wait) / 1000,
+                            "slow reorder gap"
+                        );
+                    } else {
+                        debug!(
+                            target: TARGET,
+                            peer,
+                            stream,
+                            missing_seq = seq,
+                            highest_buffered = gap.highest_buffered,
+                            released = chunks.len(),
+                            wait_us = micros(gap.wait),
+                            "reorder gap closed"
+                        );
+                    }
                 }
-                result
+                chunks
             }
-            std::cmp::Ordering::Greater => {
-                // Out of order: buffer
-                debug!(
-                    "Reorder: buffering seq {} for ({}, {}), expecting {}",
-                    seq, session_key.0, session_key.1, buf.next_seq
-                );
-                buf.buffer.insert(seq, payload);
-
-                // Gap detection: if too many messages are buffered, the missing
-                // ones were likely lost (dead route).  Skipping ahead would
-                // silently corrupt the MP-SPDZ byte stream, so instead fail
-                // loudly and cancel the tunnel — the sender side already
-                // cancels after MAX_SEND_RETRIES failed retries, so the
-                // receiver must not paper over a permanent gap either.
-                if buf.buffer.len() > MAX_REORDER_BUFFER_GAP {
-                    // len() > 0 verified above
-                    let first_buffered = buf.buffer.keys().next().copied();
-                    error!(
-                        "Reorder: unrecoverable gap for session ({}, {}): {} buffered msgs, \
-                         expected seq {} but lowest buffered is {:?}. Missing seq range \
-                         [{}, {:?}). Cancelling tunnel proxy to avoid corrupting the \
-                         MP-SPDZ byte stream.",
-                        session_key.0,
-                        session_key.1,
-                        buf.buffer.len(),
-                        buf.next_seq,
-                        first_buffered,
-                        buf.next_seq,
-                        first_buffered,
-                    );
-                    self.inner.cancel_token.cancel();
-                    Vec::new()
+            Reorder::Buffered {
+                missing_seq,
+                depth,
+                opened_gap,
+            } => {
+                if let Some(s) = peer_stats {
+                    s.record_gap_depth(depth);
+                }
+                if opened_gap {
+                    debug!(target: TARGET, peer, stream, missing_seq, seq, "reorder gap opened");
                 } else {
-                    vec![]
+                    trace!(target: TARGET, peer, stream, missing_seq, seq, depth, "chunk buffered");
                 }
+                Vec::new()
             }
-            std::cmp::Ordering::Less => {
-                // Duplicate (seq < next_seq): discard
-                warn!(
-                    "Reorder: discarding duplicate seq {} for ({}, {})",
-                    seq, session_key.0, session_key.1
+            // Gap detection: if too many messages are buffered, the missing
+            // ones were likely lost (dead route).  Skipping ahead would
+            // silently corrupt the MP-SPDZ byte stream, so instead fail
+            // loudly and cancel the tunnel — the sender side already
+            // cancels after MAX_SEND_RETRIES failed retries, so the
+            // receiver must not paper over a permanent gap either.
+            Reorder::Overflow {
+                missing_seq,
+                lowest_buffered,
+                depth,
+            } => {
+                error!(
+                    "Reorder: unrecoverable gap for session ({}, {}): {} buffered msgs, \
+                     expected seq {} but lowest buffered is {:?}. Missing seq range \
+                     [{}, {:?}). Cancelling tunnel proxy to avoid corrupting the \
+                     MP-SPDZ byte stream.",
+                    peer, stream, depth, missing_seq, lowest_buffered, missing_seq, lowest_buffered,
                 );
-                vec![]
+                self.inner.cancel_token.cancel();
+                Vec::new()
             }
-        };
-        drop(state);
-        result
+            // Duplicate (seq < next_seq): a retry whose original attempt was
+            // delivered after all. Expected and harmless (the caller still
+            // ACKs it), so it is not worth a warning.
+            Reorder::Duplicate => {
+                debug!(
+                    target: TARGET,
+                    peer, stream, seq, "discarding duplicate chunk"
+                );
+                Vec::new()
+            }
+        }
     }
 }
 
@@ -932,6 +1151,7 @@ mod tests {
         let peer = SigningKey::from_bytes(&[2u8; 32]);
         MpcTunnelProxy::new(MpcTunnelConfig {
             api: api.clone(),
+            routing: RoutingContexts::new(api.clone()),
             party_id: 0,
             session_id: "unit-test-session".into(),
             party_routes: HashMap::new(),
@@ -1021,7 +1241,7 @@ mod tests {
             let p_open = proxy.clone();
             let data = tokio::spawn(async move {
                 p_data
-                    .buffer_if_no_session(key, 0, vec![0xAA])
+                    .buffer_if_no_session(key, InboundChunk::new(0, vec![0xAA]))
                     .await
                     .unwrap()
             });

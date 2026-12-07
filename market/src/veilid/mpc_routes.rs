@@ -4,8 +4,8 @@ use std::sync::Arc;
 use tokio::sync::{Mutex, Notify};
 use tracing::{debug, info, warn};
 use veilid_core::{
-    KeyPair, PrivateSpec, PublicKey, RecordKey, RouteBlob, RouteId, SafetySelection, SafetySpec,
-    Sequencing, Stability, Target, VeilidAPI, CRYPTO_KIND_VLD0,
+    KeyPair, PrivateSpec, PublicKey, RecordKey, RouteBlob, RouteId, Sequencing, Stability, Target,
+    VeilidAPI, CRYPTO_KIND_VLD0,
 };
 
 use super::bid_announcement::{validate_timestamp, AuctionMessage, MpcRouteEntry, SignedEnvelope};
@@ -14,7 +14,8 @@ use super::peer_routes::{
     allocate_own_route, import_peer_route, release_own_route, self_import_own_route,
     send_via_peer_routes,
 };
-use crate::config::{bid_subkeys, mpc_route_hop_count, now_unix};
+use super::routing::RoutingContexts;
+use crate::config::{bid_subkeys, now_unix};
 use crate::error::{MarketError, MarketResult};
 
 /// Manages Veilid private route lifecycle for MPC parties.
@@ -29,6 +30,8 @@ use crate::error::{MarketError, MarketResult};
 #[derive(Clone)]
 pub struct MpcRouteManager {
     api: VeilidAPI,
+    /// Shared routing contexts; broadcasts use [`RoutingContexts::control`].
+    routing: RoutingContexts,
     party_id: usize,
     my_route_id: Option<RouteId>,
     my_route_blob: Option<RouteBlob>, // Route blob for sharing with other parties
@@ -93,9 +96,10 @@ pub(crate) fn parse_ready_ack(
 
 impl MpcRouteManager {
     /// Create a new route manager for the given party.
-    pub fn new(api: VeilidAPI, party_id: usize) -> Self {
+    pub fn new(api: VeilidAPI, routing: RoutingContexts, party_id: usize) -> Self {
         Self {
             api,
+            routing,
             party_id,
             my_route_id: None,
             my_route_blob: None,
@@ -226,15 +230,7 @@ impl MpcRouteManager {
         peer_route_blobs: &[(String, Vec<u8>)],
         label: &str,
     ) -> MarketResult<usize> {
-        let routing_context = self
-            .api
-            .routing_context()?
-            .with_safety(SafetySelection::Safe(SafetySpec {
-                preferred_route: None,
-                hop_count: mpc_route_hop_count(),
-                stability: Stability::LowLatency,
-                sequencing: Sequencing::PreferOrdered,
-            }))?;
+        let routing_context = self.routing.control()?;
 
         let delivered = send_via_peer_routes(&self.api, peer_route_blobs, label, |route_id| {
             routing_context.app_call(Target::RouteId(route_id), data.to_vec())
@@ -506,15 +502,7 @@ impl MpcRouteManager {
         );
         let data = ready_msg.to_signed_bytes(signing_key)?;
 
-        let routing_context = self
-            .api
-            .routing_context()?
-            .with_safety(SafetySelection::Safe(SafetySpec {
-                preferred_route: None,
-                hop_count: mpc_route_hop_count(),
-                stability: Stability::LowLatency,
-                sequencing: Sequencing::PreferOrdered,
-            }))?;
+        let routing_context = self.routing.control()?;
 
         // Snapshot: never hold received_routes across app_call round-trips
         // (incoming route announcements need it).
@@ -794,7 +782,11 @@ mod snapshot_tests {
     async fn own_route_in_dead_remote_routes_is_not_recreated() {
         use crate::mocks::make_test_route_id;
         let veilid = OfflineVeilid::start().await;
-        let mut mgr = MpcRouteManager::new(veilid.api.clone(), 0);
+        let mut mgr = MpcRouteManager::new(
+            veilid.api.clone(),
+            RoutingContexts::new(veilid.api.clone()),
+            0,
+        );
         let own = make_test_route_id(9);
         mgr.use_existing_route(own.clone(), vec![1, 2, 3]);
 
@@ -849,7 +841,11 @@ mod snapshot_tests {
     #[tokio::test]
     async fn snapshot_shares_ready_and_route_maps_without_the_lock() {
         let veilid = OfflineVeilid::start().await;
-        let manager = Arc::new(Mutex::new(MpcRouteManager::new(veilid.api.clone(), 0)));
+        let manager = Arc::new(Mutex::new(MpcRouteManager::new(
+            veilid.api.clone(),
+            RoutingContexts::new(veilid.api.clone()),
+            0,
+        )));
 
         // Network senders work on a snapshot taken under a short lock...
         let snapshot = manager.lock().await.snapshot();

@@ -1143,7 +1143,13 @@ fn playground_ipspoof_path() -> PathBuf {
     )
 }
 
+/// `BENCH_VEILID_SERVER` overrides the devnet's veilid-server binary, e.g.
+/// with a wrapper that adds `--log-directives net=debug,rpc=debug` so the
+/// relay/hop nodes' side of a stall can be captured.
 fn playground_veilid_server_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("BENCH_VEILID_SERVER") {
+        return PathBuf::from(path);
+    }
     find_veilid_binary(
         "veilid-server",
         "Build with: cd Repos/veilid && cargo build --release -p veilid-server",
