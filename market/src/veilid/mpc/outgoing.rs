@@ -1,6 +1,5 @@
 //! Outgoing MPC tunnel operations: route management and data sending.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
@@ -91,56 +90,33 @@ impl MpcTunnelProxy {
             sessions.insert(session_key, sender);
         }
 
-        // Send Open via app_call (confirmed delivery).
+        // Send Open via app_call (confirmed delivery) concurrently with the
+        // read loop, so a lost Open (a full RPC timeout per attempt) does not
+        // stall the stream. Data that overtakes the Open is buffered by the
+        // receiver (`pending_data`) and flushed once the session registers.
+        // `send_reliable` owns the retry policy; if it gives up, the tunnel is
+        // torn down exactly as for a failed Data send.
         let open_msg = MpcMessage::Open {
             source_party_id: self.inner.party_id,
             stream_id,
         };
-        let data = self.sign_mpc_message(&open_msg)?;
-        let label = format!("Open to Party {target_pid} stream {stream_id}");
-        // Tracks whether an Open has been ACKed yet (by the initial send below
-        // or by the background re-sender), so the re-sender can stop as soon
-        // as delivery is confirmed instead of blindly resending 12 times.
-        let open_acked = Arc::new(AtomicBool::new(false));
-        if let Err(e) = self.send_reliable(target_pid, data.clone(), &label).await {
-            warn!(
-                "Initial Open send to Party {} stream {} failed: {} - re-sender will retry",
-                target_pid, stream_id, e
-            );
-        } else {
-            open_acked.store(true, Ordering::Relaxed);
-        }
-        info!("Open sent to Party {} stream {}", target_pid, stream_id);
-
-        // Spawn background re-sender: re-send Open every 5s to handle lost
-        // messages, stopping as soon as any send (initial or re-send) is ACKed.
-        {
+        let open_data = self.sign_mpc_message(&open_msg)?;
+        let open_task = {
             let proxy = self.clone();
-            let cancel = self.inner.cancel_token.clone();
-            let acked = Arc::clone(&open_acked);
+            let cancel_on_fail = cancel.clone();
             tokio::spawn(async move {
-                for _ in 0..12 {
-                    if acked.load(Ordering::Relaxed) || cancel.is_cancelled() {
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_secs(
-                        crate::config::MPC_OPEN_RESEND_INTERVAL_SECS,
-                    ))
-                    .await;
-                    if acked.load(Ordering::Relaxed) || cancel.is_cancelled() {
-                        break;
-                    }
-                    if proxy
-                        .send_reliable(target_pid, data.clone(), "Open re-send")
-                        .await
-                        .is_ok()
-                    {
-                        acked.store(true, Ordering::Relaxed);
-                        break;
+                let label = format!("Open to Party {target_pid} stream {stream_id}");
+                match proxy.send_reliable(target_pid, open_data, &label).await {
+                    Ok(()) => info!("Open sent to Party {} stream {}", target_pid, stream_id),
+                    Err(e) => {
+                        error!(
+                            "Open to Party {target_pid} stream {stream_id}: delivery failed ({e}) - cancelling tunnel proxy"
+                        );
+                        cancel_on_fail.cancel();
                     }
                 }
-            });
-        }
+            })
+        };
 
         // Read loop: local TCP → Veilid
         let my_pid = self.inner.party_id;
@@ -237,7 +213,9 @@ impl MpcTunnelProxy {
         // shutting down and need to release the socket promptly so that a
         // retry can re-bind the same port.
         if !cancelled {
-            // Drain pipeline: wait for all in-flight sends before Close
+            // Ensure the Open was delivered (or given up) before Close, then
+            // drain the pipeline: wait for all in-flight sends.
+            let _ = open_task.await;
             let _ = send_sem.acquire_many(SEND_PIPELINE_DEPTH).await;
 
             // Send Close via app_call (best-effort)

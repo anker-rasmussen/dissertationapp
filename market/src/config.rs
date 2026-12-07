@@ -139,9 +139,6 @@ pub const MPC_SYN_ACK_ROUND_SECS: u64 = 5;
 /// Maximum SYN/ACK rounds before failing (5s × 6 = 30s total).
 pub const MPC_SYN_ACK_MAX_ROUNDS: u32 = 6;
 
-/// Interval for Open re-send retries to handle route-death.
-pub const MPC_OPEN_RESEND_INTERVAL_SECS: u64 = 5;
-
 /// Post-accept delay while holding the local connect mutex (ms).
 pub const MPC_POST_ACCEPT_DELAY_MS: u64 = 20;
 
