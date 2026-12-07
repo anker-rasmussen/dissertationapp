@@ -264,17 +264,15 @@ pub async fn submit_bid(
         bidder: bidder.clone(),
         commitment: bid.commitment,
         timestamp,
-        // Placeholder (will be updated with the actual DHT key after publish)
+        // Filled in by publish_bid with the new record's key before its
+        // single write. (Writing a placeholder first and the real key in a
+        // second write let peers read the stale first version for seconds
+        // and reject the announcement as a bid key mismatch.)
         bid_key: listing_record_key.clone(),
         signing_pubkey,
     };
     let bid_record_own = bid_ops.publish_bid(bid_record.clone()).await?;
-
-    // Update bid_key with the actual DHT record key
     bid_record.bid_key = bid_record_own.key.clone();
-    // Re-write finalized BidRecord so persisted data carries the real bid_key.
-    dht.set_value(&bid_record_own, bid_record.to_cbor()?)
-        .await?;
 
     // Atomically commit value/nonce + bid_key locally (refuses a concurrent
     // second bid that raced past the early check above).

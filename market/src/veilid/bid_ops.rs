@@ -19,8 +19,14 @@ impl<D: DhtStore> BidOperations<D> {
     }
 
     /// Publish a bid to the DHT
-    pub async fn publish_bid(&self, bid: BidRecord) -> MarketResult<D::OwnedRecord> {
+    ///
+    /// `bid.bid_key` is overwritten with the new record's key before the one
+    /// and only write, so no reader can ever observe a BidRecord whose
+    /// `bid_key` is not its own location (bid-announcement validation rejects
+    /// such records as a key mismatch).
+    pub async fn publish_bid(&self, mut bid: BidRecord) -> MarketResult<D::OwnedRecord> {
         let record = self.dht.create_record().await?;
+        bid.bid_key = D::record_key(&record);
         let data = bid.to_cbor()?;
         self.dht.set_value(&record, data).await?;
         let key = D::record_key(&record);
@@ -141,6 +147,9 @@ mod tests {
         let key = MockDht::record_key(&record);
 
         assert!(dht.has_record(&key).await);
+        // Written once, already carrying its own location.
+        let stored = ops.fetch_bid(&key).await.unwrap().unwrap();
+        assert_eq!(stored.bid_key, key);
     }
 
     #[tokio::test]
