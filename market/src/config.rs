@@ -6,7 +6,8 @@
 /// Number of DHT subkeys per record.
 /// - Subkey 0: Primary data (listing)
 /// - Subkey 1: Bid announcement registry (G-Set CRDT, seller-owned)
-pub const DHT_SUBKEY_COUNT: u16 = 2;
+/// - Subkey 2: Sealed content key for the verified winner (seller-owned)
+pub const DHT_SUBKEY_COUNT: u16 = 3;
 
 /// Subkey indices for listing DHT records.
 pub mod subkeys {
@@ -14,6 +15,9 @@ pub mod subkeys {
     pub const LISTING: u32 = 0;
     /// Bid announcement registry (state-based G-Set, merged at read time).
     pub const BID_ANNOUNCEMENTS: u32 = 1;
+    /// Signed `DecryptionHashTransfer` carrying the HPKE-sealed content key
+    /// (written by the seller after verifying the winner; see `key_delivery`).
+    pub const SEALED_CONTENT_KEY: u32 = 2;
 }
 
 /// Subkey indices for bid DHT records.
