@@ -816,7 +816,11 @@ mod snapshot_tests {
     async fn dead_borrowed_route_replacement_is_owned() {
         use crate::mocks::make_test_route_id;
         let veilid = OfflineVeilid::start().await;
-        let mut mgr = MpcRouteManager::new(veilid.api.clone(), 0);
+        let mut mgr = MpcRouteManager::new(
+            veilid.api.clone(),
+            RoutingContexts::new(veilid.api.clone()),
+            0,
+        );
         let borrowed = make_test_route_id(11);
         mgr.use_existing_route(borrowed.clone(), vec![1, 2, 3]);
         assert!(mgr.borrowed_route);
