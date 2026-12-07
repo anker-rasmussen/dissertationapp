@@ -242,6 +242,10 @@ fn main() -> MarketResult<()> {
                     return;
                 }
             };
+            // Restore bid secrets from a previous run (and persist new ones).
+            if let Err(e) = bid_storage.attach_table_store(&api).await {
+                warn!("Bid storage not persisted, bids will not survive a restart: {e}");
+            }
             let network_key = market::config::network_key();
             let coordinator_shutdown = shutdown_bg.clone();
             let coordinator = Arc::new(market::AuctionCoordinator::new(

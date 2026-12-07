@@ -211,6 +211,9 @@ async fn main() {
         }
     };
     let bid_storage = BidStorage::new();
+    if let Err(e) = bid_storage.attach_table_store(&api).await {
+        warn!("Bid storage not persisted, bids will not survive a restart: {e}");
+    }
     let shutdown = CancellationToken::new();
     let network_key = config::network_key();
 
