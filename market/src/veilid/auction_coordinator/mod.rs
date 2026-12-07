@@ -555,6 +555,15 @@ impl AuctionCoordinator {
         self.broadcast_route.lock().await.is_some()
     }
 
+    /// Number of other nodes whose broadcast route this node reads from the
+    /// master registry (a fresh network read), i.e. the peers it can reach.
+    pub async fn visible_peer_count(&self) -> usize {
+        let mut ops = self.registry_ops.lock().await;
+        ops.fetch_route_blobs(&self.my_node_id.to_string())
+            .await
+            .map_or(0, |routes| routes.len())
+    }
+
     /// Check if this node owns (created) the given listing.
     pub async fn is_listing_owner(&self, listing_key: &RecordKey) -> bool {
         self.owned_listings.lock().await.contains_key(listing_key)

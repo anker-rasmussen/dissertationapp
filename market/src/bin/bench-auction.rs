@@ -362,11 +362,12 @@ impl HeadlessParticipant {
         Ok(resp)
     }
 
-    async fn wait_for_routes(&mut self, timeout_secs: u64) -> anyhow::Result<()> {
+    async fn wait_for_routes(&mut self, timeout_secs: u64, min_peers: usize) -> anyhow::Result<()> {
         let resp = self
             .send(&serde_json::json!({
                 "cmd": "WaitForRoutes",
                 "timeout_secs": timeout_secs,
+                "min_peers": min_peers,
             }))
             .await?;
         if resp.get("status").and_then(|s| s.as_str()) == Some("Err") {
@@ -1157,6 +1158,8 @@ fn playground_veilid_server_path() -> PathBuf {
 }
 
 const PLAYGROUND_DATA_DIR: &str = "/tmp/veilid-playground-bench";
+/// Per-participant bound on the pre-trial route/peer-visibility wait.
+const WAIT_ROUTES_TIMEOUT_SECS: u64 = 60;
 const PLAYGROUND_BASE_PORT: u16 = 5150;
 
 /// Start playground devnet with the given number of nodes.
@@ -1783,11 +1786,18 @@ async fn run_auction_iteration(
             break 'trial;
         }
 
-        // Wait for routes
+        // Wait until every participant has a broadcast route and reads every
+        // other participant's route from the master registry. A node that
+        // attached with an empty routing table (est. network size 0) cannot
+        // read or publish DHT records yet; starting the trial then made its
+        // PlaceBid fail with KeyNotFound, or its bid miss the seller's party
+        // set. Waiting turns that into a settle delay (or a wait_routes
+        // failure) instead of a misattributed place_bid/key_delivery failure.
         eprintln!("[bench] Waiting for routes...");
+        let min_peers = participants.len() - 1;
         let mut wait_routes_failed = false;
         for p in &mut participants {
-            if let Err(e) = p.wait_for_routes(30).await {
+            if let Err(e) = p.wait_for_routes(WAIT_ROUTES_TIMEOUT_SECS, min_peers).await {
                 eprintln!("[bench] WaitForRoutes failed: {e}");
                 wait_routes_failed = true;
                 break;

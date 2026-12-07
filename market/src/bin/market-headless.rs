@@ -48,9 +48,14 @@ enum TestCommand {
     GetDecryptionKey {
         listing_key: String,
     },
-    /// Wait until this node's broadcast route is created.
+    /// Wait until this node's broadcast route is created and, with
+    /// `min_peers`, until it reads at least that many peers' routes from the
+    /// master registry (proof that its DHT view has converged; a node that
+    /// attached with an empty routing table cannot see the market yet).
     WaitForRoutes {
         timeout_secs: u64,
+        #[serde(default)]
+        min_peers: usize,
     },
     GetNodeId,
     Shutdown,
@@ -399,30 +404,41 @@ async fn main() {
                 });
             }
 
-            TestCommand::WaitForRoutes { timeout_secs } => {
+            TestCommand::WaitForRoutes {
+                timeout_secs,
+                min_peers,
+            } => {
                 let start = std::time::Instant::now();
                 let timeout = std::time::Duration::from_secs(timeout_secs);
+                let mut peers = 0;
                 loop {
-                    if coordinator.has_broadcast_route().await {
-                        info!("Broadcast route ready ({}s)", start.elapsed().as_secs());
+                    let has_route = coordinator.has_broadcast_route().await;
+                    if has_route && min_peers > 0 {
+                        peers = coordinator.visible_peer_count().await;
+                    }
+                    if has_route && peers >= min_peers {
+                        info!(
+                            "Broadcast route ready, {peers} peer route(s) visible ({}s)",
+                            start.elapsed().as_secs()
+                        );
                         emit_json(&TestResponse::Ok {
                             data: Some(serde_json::json!({
                                 "elapsed_secs": start.elapsed().as_secs(),
+                                "peers": peers,
                             })),
                         });
                         break;
                     }
                     if start.elapsed() >= timeout {
-                        warn!(
-                            "Route wait timeout: no broadcast route after {}s",
-                            timeout_secs
-                        );
-                        emit_json(&TestResponse::Err {
-                            message: format!(
-                                "Timeout waiting for broadcast route after {}s",
-                                timeout_secs
-                            ),
-                        });
+                        let message = if has_route {
+                            format!(
+                                "Timeout after {timeout_secs}s: {peers}/{min_peers} peer routes visible"
+                            )
+                        } else {
+                            format!("Timeout waiting for broadcast route after {timeout_secs}s")
+                        };
+                        warn!("Route wait failed: {message}");
+                        emit_json(&TestResponse::Err { message });
                         break;
                     }
                     tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
