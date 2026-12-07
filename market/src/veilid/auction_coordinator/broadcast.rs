@@ -198,32 +198,39 @@ impl AuctionCoordinator {
         };
 
         let routing_context = self.mpc.routing.control()?;
+        let mut delivered: Vec<String> = Vec::new();
 
         loop {
-            if route_blobs.is_empty() {
-                warn!("No peer route blobs in registry, nothing to broadcast");
-                return Ok(Vec::new());
+            let pending: Vec<(String, Vec<u8>)> = route_blobs
+                .into_iter()
+                .filter(|(node_id, _)| !delivered.contains(node_id))
+                .collect();
+            if pending.is_empty() {
+                if delivered.is_empty() {
+                    warn!("No peer route blobs in registry, nothing to broadcast");
+                }
+                return Ok(delivered);
             }
 
             // Imported handles are shared with the MPC tunnel and route
             // managers (a peer's MPC route is usually its broadcast route),
             // so they are never released here; see `peer_routes`.
-            let delivered =
-                send_via_peer_routes(&self.api, &route_blobs, "broadcast", |route_id| {
-                    routing_context.app_call(Target::RouteId(route_id), data.to_vec())
-                })
-                .await;
-
-            if !delivered.is_empty() {
+            let reached = send_via_peer_routes(&self.api, &pending, "broadcast", |route_id| {
+                routing_context.app_call(Target::RouteId(route_id), data.to_vec())
+            })
+            .await;
+            let all_reached = reached.len() == pending.len();
+            delivered.extend(reached);
+            if all_reached || from_network {
+                if delivered.is_empty() {
+                    warn!("Broadcast failed for all {} route blobs", pending.len());
+                }
                 return Ok(delivered);
             }
-            warn!("Broadcast failed for all {} route blobs", route_blobs.len());
-            if from_network {
-                return Ok(delivered);
-            }
 
-            // Cached routes may be stale: read the registry once and retry.
-            debug!("Broadcast reached no peers via cached routes; refreshing registry");
+            // A cached route failed: the peer may have re-registered a new
+            // one. Read the registry once and retry the peers not reached.
+            debug!("Broadcast missed peers via cached routes; refreshing registry");
             route_blobs = self
                 .registry_ops
                 .lock()
