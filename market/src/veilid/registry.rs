@@ -1,20 +1,30 @@
+use std::future::Future;
+use std::time::Duration;
+
+use futures::FutureExt;
 use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
 use veilid_core::{
-    BareKeyPair, BareOpaqueRecordKey, BarePublicKey, BareRecordKey, BareSecretKey, DHTSchema,
-    KeyPair, RecordKey, VeilidAPIError, CRYPTO_KIND_VLD0,
+    BareKeyPair, BarePublicKey, BareSecretKey, DHTSchema, KeyPair, RecordKey, VeilidAPI,
+    VeilidAPIError, VeilidAPIResult, CRYPTO_KIND_VLD0,
 };
 
-use super::dht::{lease_record, DHTOperations, OwnedDHTRecord};
+use super::dht::{DHTOperations, RecordHandle};
 use super::registry_types::{
     CatalogEntry, MarketRegistry, RegistryEntry, RouteEntry, SellerCatalog, SellerEntry,
 };
 use crate::config::now_unix;
 use crate::error::{MarketError, MarketResult};
 
-/// How long `ensure_master_registry` waits for the network to come online
-/// (open returns TryAgain) before giving up instead of creating the record.
-const MASTER_REGISTRY_OPEN_OFFLINE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long `ensure_master_registry` waits for the node to come online
+/// before giving up instead of creating the record.
+const MASTER_REGISTRY_OPEN_OFFLINE_WAIT: Duration = Duration::from_secs(30);
+
+/// Attempts for a DHT open that keeps failing with `TryAgain`.
+const TRANSIENT_RETRY_ATTEMPTS: u32 = 5;
+
+/// First backoff between `TryAgain` attempts; doubles each time (~3.75 s total).
+const TRANSIENT_RETRY_INITIAL_DELAY: Duration = Duration::from_millis(250);
 
 /// Bound on compare-and-merge retries when flushing the shared master registry.
 const REGISTRY_FLUSH_MAX_ATTEMPTS: u32 = 5;
@@ -37,6 +47,53 @@ fn derive_registry_keypair(network_key: &str) -> KeyPair {
     KeyPair::new(CRYPTO_KIND_VLD0, BareKeyPair::new(bare_pub, bare_sec))
 }
 
+/// Schema of the master registry record. It is part of the record key, so
+/// changing it moves the registry (see `docs/registry-subkeys.md`).
+fn master_registry_schema() -> MarketResult<DHTSchema> {
+    DHTSchema::dflt(1).map_err(|e| MarketError::Dht(format!("Failed to create DHT schema: {e}")))
+}
+
+/// The master registry's record key: Veilid's deterministic key for the
+/// shared owner and [`master_registry_schema`], with no encryption secret
+/// (every node must read it), so all nodes on a network derive the same key.
+///
+/// `VeilidAPI::get_dht_record_key` is local crypto only ("despite being
+/// `async` it makes no network round-trip") and completes on its first poll,
+/// which lets synchronous callers use it.
+fn derive_master_registry_key(api: &VeilidAPI, owner: &KeyPair) -> MarketResult<RecordKey> {
+    let schema = master_registry_schema()?;
+    api.get_dht_record_key(schema, owner.key(), None)
+        .now_or_never()
+        .ok_or_else(|| MarketError::Dht("get_dht_record_key did not complete locally".into()))?
+        .map_err(|e| MarketError::Dht(format!("Failed to derive master registry key: {e}")))
+}
+
+/// Run `op`, retrying `TryAgain` (transient: offline, or no node answered)
+/// with exponential backoff; any other outcome is returned as is.
+async fn retry_transient<T, F, Fut>(
+    attempts: u32,
+    initial_delay: Duration,
+    mut op: F,
+) -> VeilidAPIResult<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = VeilidAPIResult<T>>,
+{
+    let mut delay = initial_delay;
+    let mut attempt = 1;
+    loop {
+        match op().await {
+            Err(VeilidAPIError::TryAgain { message }) if attempt < attempts => {
+                debug!(attempt, ?delay, "DHT operation deferred: {message}");
+                tokio::time::sleep(delay).await;
+                delay = delay.saturating_mul(2);
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
 // ── Operations ───────────────────────────────────────────────────────
 
 /// Shared-keypair registry operations.
@@ -47,51 +104,51 @@ fn derive_registry_keypair(network_key: &str) -> KeyPair {
 /// - **Any node**: can create-or-open the master registry, register sellers.
 /// - **Seller node**: owns its own catalog DHT record, adds listings.
 /// - **All nodes**: can read the master registry + seller catalogs for discovery.
+///
+/// Both records stay open (through the node's record pool) for as long as
+/// this value lives.
 pub struct RegistryOperations {
     dht: DHTOperations,
     /// Shared keypair derived from the network key (all nodes have the same one).
     shared_keypair: KeyPair,
-    /// The master registry DHT key (set after create-or-open).
+    /// The only master registry key valid on this network.
+    derived_master_registry_key: RecordKey,
+    /// The master registry DHT key (set after create-or-open, or from a peer).
     master_registry_key: Option<RecordKey>,
-    /// This seller's catalog DHT record (sellers only).
-    seller_catalog_record: Option<OwnedDHTRecord>,
+    /// The master registry, open for writing with the shared keypair.
+    master_registry: Option<RecordHandle>,
+    /// This seller's catalog record, open with its owner keypair (sellers only).
+    seller_catalog: Option<RecordHandle>,
     /// Local G-Set replica rebuilt from DHT on startup; gossip fills gaps.
     local_registry: MarketRegistry,
 }
 
 impl RegistryOperations {
+    /// Registry operations for the network identified by `network_key`.
+    ///
+    /// # Panics
+    ///
+    /// If `dht`'s Veilid API has already been shut down.
+    #[allow(
+        clippy::expect_used,
+        reason = "key derivation is local and fails only on a shut-down API"
+    )]
     pub fn new(dht: DHTOperations, network_key: &str) -> Self {
+        let shared_keypair = derive_registry_keypair(network_key);
+        let derived_master_registry_key = derive_master_registry_key(dht.api(), &shared_keypair)
+            .expect("master registry key derivation needs a running Veilid API");
         Self {
             dht,
-            shared_keypair: derive_registry_keypair(network_key),
+            shared_keypair,
+            derived_master_registry_key,
             master_registry_key: None,
-            seller_catalog_record: None,
+            master_registry: None,
+            seller_catalog: None,
             local_registry: MarketRegistry::default(),
         }
     }
 
     // ── Master registry (any node) ─────────────────────────────────
-
-    /// Compute the deterministic record key for the master registry.
-    ///
-    /// Replicates Veilid's internal key derivation:
-    /// `BLAKE3(VLD0_bytes || owner_pubkey || schema_compiled)`.
-    /// Since the shared keypair is deterministic (derived from the network key),
-    /// all nodes on the same network compute the same record key.
-    fn compute_master_registry_key(&self) -> RecordKey {
-        let owner_key: &[u8] = &self.shared_keypair.value().key();
-        // DHTSchema::dflt(1).compile() = FourCC "DFLT" + 1u16 little-endian
-        let schema_data: [u8; 6] = [b'D', b'F', b'L', b'T', 1, 0];
-
-        let mut hash_input = Vec::with_capacity(4 + owner_key.len() + schema_data.len());
-        hash_input.extend_from_slice(b"VLD0");
-        hash_input.extend_from_slice(owner_key);
-        hash_input.extend_from_slice(&schema_data);
-
-        let hash = blake3::hash(&hash_input);
-        let opaque = BareOpaqueRecordKey::new(hash.as_bytes());
-        RecordKey::new(CRYPTO_KIND_VLD0, BareRecordKey::new(opaque, None))
-    }
 
     /// Create the master registry DHT record using the shared keypair.
     ///
@@ -101,33 +158,26 @@ impl RegistryOperations {
     /// `create_dht_record` unconditionally generates a **random** per-record
     /// encryption key.  Since the master registry must be readable by every
     /// node on the network (each of which would independently generate a
-    /// *different* key), we immediately close the encrypted handle and
-    /// re-open the record **without** an encryption key so that values are
-    /// stored in plaintext on the DHT.
+    /// *different* key), we release the encrypted handle and re-open the
+    /// record by its derived key, which has **no** encryption key, so that
+    /// values are stored in plaintext on the DHT.
     pub async fn create_master_registry(&mut self) -> MarketResult<RecordKey> {
-        let routing_context = self.dht.routing_context()?;
-        let schema = DHTSchema::dflt(1)
-            .map_err(|e| MarketError::Dht(format!("Failed to create DHT schema: {e}")))?;
-
-        // Step 1: allocate the record (generates a random encryption key).
-        let descriptor = routing_context
-            .create_dht_record(CRYPTO_KIND_VLD0, schema, Some(self.shared_keypair.clone()))
+        let records = self.dht.records();
+        let created = records
+            .create(master_registry_schema()?, Some(self.shared_keypair.clone()))
             .await
             .map_err(|e| MarketError::Dht(format!("Failed to create master registry: {e}")))?;
+        let created_opaque = created.key().opaque();
+        created.release().await;
 
-        // Step 2: close the encrypted handle.
-        routing_context
-            .close_dht_record(descriptor.key())
-            .await
-            .map_err(|e| {
-                MarketError::Dht(format!("Failed to close encrypted registry handle: {e}"))
-            })?;
-
-        // Step 3: re-open with the deterministic key (no encryption key).
-        let key = self.compute_master_registry_key();
-        let _lease = lease_record(&key).await;
-        let _ = routing_context
-            .open_dht_record(key.clone(), Some(self.shared_keypair.clone()), None)
+        let key = self.derived_master_registry_key.clone();
+        if created_opaque != key.opaque() {
+            return Err(MarketError::Dht(format!(
+                "Created master registry {created_opaque} does not match derived key {key}"
+            )));
+        }
+        let handle = records
+            .open_write(&key, self.shared_keypair.clone())
             .await
             .map_err(|e| {
                 MarketError::Dht(format!(
@@ -135,22 +185,16 @@ impl RegistryOperations {
                 ))
             })?;
 
-        // Step 4: write initial data in plaintext.
-        let empty = MarketRegistry::default();
-        let data = empty.to_cbor().map_err(|e| {
+        let data = MarketRegistry::default().to_cbor().map_err(|e| {
             MarketError::Serialization(format!("Failed to serialize empty registry: {e}"))
         })?;
-        let write_result = routing_context
-            .set_dht_value(key.clone(), 0, data, None)
+        handle
+            .set(0, data)
             .await
-            .map_err(|e| MarketError::Dht(format!("Failed to set initial registry value: {e}")));
-
-        // Step 5: close the plaintext handle (always, even on error).
-        routing_context.close_dht_record(key.clone()).await.ok();
-
-        write_result?;
+            .map_err(|e| MarketError::Dht(format!("Failed to set initial registry value: {e}")))?;
 
         info!("Created master registry at: {}", key);
+        self.master_registry = Some(handle);
         self.master_registry_key = Some(key.clone());
         Ok(key)
     }
@@ -158,92 +202,67 @@ impl RegistryOperations {
     /// Ensure the master registry is available.
     ///
     /// 1. If the key is already known (from a peer broadcast or prior call), returns it.
-    /// 2. Otherwise, computes the deterministic key and tries to open it
-    ///    (handles restart / DHT-replication scenarios).
-    /// 3. Falls back to creating a new record if it doesn't exist locally yet.
+    /// 2. Otherwise waits for the node to come online, then opens the record by
+    ///    its derived key (handles restart / DHT-replication scenarios).
+    /// 3. Creates the record only if the network definitely does not have it.
     pub async fn ensure_master_registry(&mut self) -> MarketResult<RecordKey> {
         if let Some(key) = &self.master_registry_key {
             return Ok(key.clone());
         }
 
-        // Compute the deterministic key and try to open the existing record.
-        // This handles two cases:
-        //   a) Record exists from a previous app session (same node restart)
-        //   b) Record was replicated here from another node that created it
-        let expected_key = self.compute_master_registry_key();
-        let routing_context = self.dht.routing_context()?;
+        // Only a definite "no such record on the network" may create it. Before
+        // PublicInternet is ready an open fails with TryAgain ("offline");
+        // creating then writes an empty seq-0 registry offline, and that node
+        // never converged with everyone else's registry: it saw no peers' routes
+        // and no peer saw its route, so it missed every announcement (bench:
+        // place_bid KeyNotFound, excluded bidders, key_delivery failures on cold
+        // devnets). So wait for attachment once, then treat TryAgain as transient.
+        self.dht
+            .wait_until_online(MASTER_REGISTRY_OPEN_OFFLINE_WAIT)
+            .await?;
 
-        let lease = lease_record(&expected_key).await;
-        let started = std::time::Instant::now();
-        loop {
-            let open_result = routing_context
-                .open_dht_record(
-                    expected_key.clone(),
-                    Some(self.shared_keypair.clone()),
-                    None,
-                )
-                .await;
-            match open_result {
-                Ok(_) => {
-                    info!("Opened existing master registry at: {}", expected_key);
-                    self.master_registry_key = Some(expected_key.clone());
-
-                    // Seed local replica from DHT
-                    if let Ok(Some(v)) = routing_context
-                        .get_dht_value(expected_key.clone(), 0, true)
-                        .await
-                    {
-                        if !v.data().is_empty() {
-                            if let Ok(remote) = MarketRegistry::from_cbor(v.data()) {
-                                self.local_registry.merge(&remote);
-                                info!(
-                                    sellers = self.local_registry.sellers.len(),
-                                    "Seeded local replica from DHT"
-                                );
-                            }
-                        }
+        let key = self.derived_master_registry_key.clone();
+        let opened = retry_transient(
+            TRANSIENT_RETRY_ATTEMPTS,
+            TRANSIENT_RETRY_INITIAL_DELAY,
+            || {
+                self.dht
+                    .records()
+                    .open_write(&key, self.shared_keypair.clone())
+            },
+        )
+        .await;
+        match opened {
+            Ok(handle) => {
+                info!("Opened existing master registry at: {}", key);
+                // Seed local replica from DHT
+                if let Ok(Some(v)) = handle.get(0, true).await {
+                    if let Ok(remote) = MarketRegistry::from_cbor(v.data()) {
+                        self.local_registry.merge(&remote);
+                        info!(
+                            sellers = self.local_registry.sellers.len(),
+                            "Seeded local replica from DHT"
+                        );
                     }
-
-                    routing_context
-                        .close_dht_record(expected_key.clone())
-                        .await
-                        .ok();
-                    return Ok(expected_key);
                 }
-                // Only a definite "no such record on the network" may create it.
-                // Before PublicInternet is ready the open fails with TryAgain
-                // ("offline"); creating then writes an empty seq-0 registry
-                // offline, and that node never converged with everyone else's
-                // registry: it saw no peers' routes and no peer saw its route, so
-                // it missed every announcement (bench: place_bid KeyNotFound,
-                // excluded bidders, key_delivery failures on cold devnets).
-                Err(VeilidAPIError::TryAgain { message })
-                    if started.elapsed() < MASTER_REGISTRY_OPEN_OFFLINE_WAIT =>
-                {
-                    debug!("Master registry open deferred (network not ready): {message}");
-                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                }
-                Err(VeilidAPIError::KeyNotFound { .. }) => {
-                    debug!("Master registry not found on the network, will create");
-                    break;
-                }
-                Err(e) => {
-                    return Err(MarketError::Dht(format!(
-                        "Failed to open master registry {expected_key}: {e}"
-                    )));
-                }
+                self.master_registry = Some(handle);
+                self.master_registry_key = Some(key.clone());
+                Ok(key)
             }
+            Err(VeilidAPIError::KeyNotFound { .. }) => {
+                debug!("Master registry not found on the network, will create");
+                self.create_master_registry().await
+            }
+            Err(e) => Err(MarketError::Dht(format!(
+                "Failed to open master registry {key}: {e}"
+            ))),
         }
-        // create_master_registry takes the same lease
-        drop(lease);
-
-        self.create_master_registry().await
     }
 
     /// The only master registry key valid on this network (derived from the
-    /// network key, see [`Self::compute_master_registry_key`]).
+    /// network key, see [`derive_master_registry_key`]).
     pub fn expected_master_registry_key(&self) -> RecordKey {
-        self.compute_master_registry_key()
+        self.derived_master_registry_key.clone()
     }
 
     /// Set the master registry key (received from a peer broadcast).
@@ -254,17 +273,38 @@ impl RegistryOperations {
     /// registry (and the signing-key lookups built on it) to a record it
     /// controls.  Returns `true` if the key was accepted.
     pub fn set_master_registry_key(&mut self, key: RecordKey) -> bool {
-        let expected = self.compute_master_registry_key();
-        if key != expected {
+        if key != self.derived_master_registry_key {
             warn!(
                 "Rejecting master registry key {} (expected derived key {})",
-                key, expected
+                key, self.derived_master_registry_key
             );
             return false;
         }
         debug!("Set master registry key: {}", key);
         self.master_registry_key = Some(key);
         true
+    }
+
+    /// The open master registry record, opening it on first use.
+    ///
+    /// One attempt only: callers hold the coordinator's registry lock and
+    /// already retry on their own schedule (unlike [`Self::ensure_master_registry`]).
+    async fn master_registry(&mut self) -> MarketResult<RecordHandle> {
+        if let Some(handle) = &self.master_registry {
+            return Ok(handle.clone());
+        }
+        let key = self
+            .master_registry_key
+            .clone()
+            .ok_or_else(|| MarketError::InvalidState("Master registry key not known yet".into()))?;
+        let handle = self
+            .dht
+            .records()
+            .open_write(&key, self.shared_keypair.clone())
+            .await
+            .map_err(|e| MarketError::Dht(format!("Failed to open registry record: {e}")))?;
+        self.master_registry = Some(handle.clone());
+        Ok(handle)
     }
 
     /// Register a seller in the master registry via local-replica G-Set merge.
@@ -300,41 +340,20 @@ impl RegistryOperations {
 
     /// Flush the local G-Set replica to the DHT.
     ///
-    /// Opens the shared registry record, reads the current DHT state, merges our
-    /// local replica on top, and writes the merged result back.  Best-effort: a
+    /// Reads the shared registry record's current DHT state, merges our local
+    /// replica on top, and writes the merged result back.  Best-effort: a
     /// failure here does not lose data because the local replica is the source of
     /// truth and will be flushed again on the next write.
-    async fn flush_registry_to_dht(&self) -> MarketResult<()> {
-        let registry_key = self
-            .master_registry_key
-            .as_ref()
-            .ok_or_else(|| MarketError::InvalidState("Master registry key not known yet".into()))?
-            .clone();
-
-        let routing_context = self.dht.routing_context()?;
-        let _lease = lease_record(&registry_key).await;
-        let _ = routing_context
-            .open_dht_record(
-                registry_key.clone(),
-                Some(self.shared_keypair.clone()),
-                None,
-            )
-            .await
-            .map_err(|e| MarketError::Dht(format!("Failed to open registry record: {e}")))?;
+    async fn flush_registry_to_dht(&mut self) -> MarketResult<()> {
+        let handle = self.master_registry().await?;
+        // Node-local flushes take turns; other nodes are handled below.
+        let _writes = handle.lock_writes().await;
 
         // Read current DHT state and merge our local replica on top.
-        let dht_data = routing_context
-            .get_dht_value(registry_key.clone(), 0, true)
+        let dht_data = handle
+            .get(0, true)
             .await
-            .map_err(|e| MarketError::Dht(format!("Failed to get registry value: {e}")));
-
-        let dht_data = match dht_data {
-            Ok(v) => v,
-            Err(e) => {
-                routing_context.close_dht_record(registry_key).await.ok();
-                return Err(e);
-            }
-        };
+            .map_err(|e| MarketError::Dht(format!("Failed to get registry value: {e}")))?;
 
         // Start from local replica (authoritative for entries this node owns),
         // then merge DHT data on top.  This ensures a fresh catalog key from
@@ -342,10 +361,8 @@ impl RegistryOperations {
         // same seller_pubkey from a previous session.
         let mut merged = self.local_registry.clone();
         if let Some(v) = dht_data {
-            if !v.data().is_empty() {
-                if let Ok(remote) = MarketRegistry::from_cbor(v.data()) {
-                    merged.merge(&remote);
-                }
+            if let Ok(remote) = MarketRegistry::from_cbor(v.data()) {
+                merged.merge(&remote);
             }
         }
 
@@ -356,34 +373,33 @@ impl RegistryOperations {
         // is lost) and write again. Ignoring it silently dropped other nodes'
         // route/seller entries until their next periodic flush (~60s), leaving
         // peers unable to reach a seller for whole auctions.
-        let write_result = async {
-            for attempt in 1..=REGISTRY_FLUSH_MAX_ATTEMPTS {
-                let data = merged.to_cbor().map_err(|e| {
-                    MarketError::Serialization(format!("Failed to serialize registry: {e}"))
-                })?;
-                let kept = routing_context
-                    .set_dht_value(registry_key.clone(), 0, data.clone(), None)
-                    .await
-                    .map_err(|e| MarketError::Dht(format!("Failed to write merged registry: {e}")))?;
-                match kept {
-                    None => return Ok(()),
-                    Some(v) if v.data() == data.as_slice() => return Ok(()),
-                    Some(v) => {
-                        debug!(attempt, "Registry write lost a race, merging and retrying");
-                        if let Ok(remote) = MarketRegistry::from_cbor(v.data()) {
-                            merged.merge(&remote);
-                        }
+        let mut written = false;
+        for attempt in 1..=REGISTRY_FLUSH_MAX_ATTEMPTS {
+            let data = merged.to_cbor().map_err(|e| {
+                MarketError::Serialization(format!("Failed to serialize registry: {e}"))
+            })?;
+            let kept = handle
+                .set(0, data.clone())
+                .await
+                .map_err(|e| MarketError::Dht(format!("Failed to write merged registry: {e}")))?;
+            match kept {
+                Some(v) if v.data() != data.as_slice() => {
+                    debug!(attempt, "Registry write lost a race, merging and retrying");
+                    if let Ok(remote) = MarketRegistry::from_cbor(v.data()) {
+                        merged.merge(&remote);
                     }
                 }
+                _ => {
+                    written = true;
+                    break;
+                }
             }
-            Err(MarketError::Dht(format!(
-                "Registry write kept losing to concurrent writers after {REGISTRY_FLUSH_MAX_ATTEMPTS} attempts"
-            )))
         }
-        .await;
-
-        routing_context.close_dht_record(registry_key).await.ok();
-        write_result?;
+        if !written {
+            return Err(MarketError::Dht(format!(
+                "Registry write kept losing to concurrent writers after {REGISTRY_FLUSH_MAX_ATTEMPTS} attempts"
+            )));
+        }
 
         info!(
             sellers = merged.sellers.len(),
@@ -486,32 +502,23 @@ impl RegistryOperations {
     // ── Seller operations ────────────────────────────────────────────
 
     /// Create (or return existing) seller catalog DHT record.
+    ///
+    /// The record stays open for the session so the seller always reads its
+    /// own catalog from the local copy (no DHT round-trip).
     pub async fn get_or_create_seller_catalog(
         &mut self,
         seller_pubkey: &str,
     ) -> MarketResult<RecordKey> {
-        if let Some(record) = &self.seller_catalog_record {
-            return Ok(record.key.clone());
+        if let Some(handle) = &self.seller_catalog {
+            return Ok(handle.key().clone());
         }
 
-        let routing_context = self.dht.routing_context()?;
         let schema = DHTSchema::dflt(1)
             .map_err(|e| MarketError::Dht(format!("Failed to create DHT schema: {e}")))?;
-
-        let descriptor = routing_context
-            .create_dht_record(CRYPTO_KIND_VLD0, schema, None)
-            .await
-            .map_err(|e| {
-                MarketError::Dht(format!("Failed to create seller catalog record: {e}"))
-            })?;
-
-        let key = descriptor.key();
-        let owner = descriptor.owner_keypair().ok_or_else(|| {
-            MarketError::Dht("Seller catalog record missing owner keypair".into())
+        let handle = self.dht.records().create(schema, None).await.map_err(|e| {
+            MarketError::Dht(format!("Failed to create seller catalog record: {e}"))
         })?;
 
-        // Initialize with empty catalog; record stays open so the seller can
-        // always read its own catalog from the local cache (no DHT round-trip).
         let empty = SellerCatalog {
             seller_pubkey: seller_pubkey.to_string(),
             listings: Vec::new(),
@@ -520,69 +527,52 @@ impl RegistryOperations {
         let data = empty.to_cbor().map_err(|e| {
             MarketError::Serialization(format!("Failed to serialize empty catalog: {e}"))
         })?;
-        routing_context
-            .set_dht_value(key.clone(), 0, data, None)
+        handle
+            .set(0, data)
             .await
             .map_err(|e| MarketError::Dht(format!("Failed to set initial catalog value: {e}")))?;
 
-        let record = OwnedDHTRecord { key, owner };
-        info!("Created seller catalog at: {}", record.key);
-        let catalog_key = record.key.clone();
-        self.seller_catalog_record = Some(record);
-
+        let catalog_key = handle.key().clone();
+        info!("Created seller catalog at: {}", catalog_key);
+        self.seller_catalog = Some(handle);
         Ok(catalog_key)
     }
 
     /// Add a listing to the seller's own catalog.
     pub async fn add_listing_to_catalog(&self, entry: CatalogEntry) -> MarketResult<()> {
-        let record = self
-            .seller_catalog_record
+        let handle = self
+            .seller_catalog
             .as_ref()
             .ok_or_else(|| MarketError::InvalidState("Seller catalog not created yet".into()))?;
+        let _writes = handle.lock_writes().await;
 
-        let routing_context = self.dht.routing_context()?;
-        let _lease = lease_record(&record.key).await;
-        let _ = routing_context
-            .open_dht_record(record.key.clone(), Some(record.owner.clone()), None)
+        // Only this node writes its catalog, so the local copy is current.
+        let value_data = handle
+            .get(0, false)
             .await
-            .map_err(|e| MarketError::Dht(format!("Failed to open catalog record: {e}")))?;
+            .map_err(|e| MarketError::Dht(format!("Failed to get catalog value: {e}")))?;
+        let mut catalog = match value_data {
+            Some(v) => SellerCatalog::from_cbor(v.data()).map_err(|e| {
+                MarketError::Serialization(format!("Failed to deserialize catalog: {e}"))
+            })?,
+            None => SellerCatalog::default(),
+        };
 
-        let result = async {
-            let value_data = routing_context
-                .get_dht_value(record.key.clone(), 0, true)
-                .await
-                .map_err(|e| MarketError::Dht(format!("Failed to get catalog value: {e}")))?;
+        catalog.add_listing(entry);
 
-            let mut catalog = match value_data {
-                Some(v) => SellerCatalog::from_cbor(v.data()).map_err(|e| {
-                    MarketError::Serialization(format!("Failed to deserialize catalog: {e}"))
-                })?,
-                None => SellerCatalog::default(),
-            };
-
-            catalog.add_listing(entry);
-
-            let data = catalog.to_cbor().map_err(|e| {
-                MarketError::Serialization(format!("Failed to serialize catalog: {e}"))
-            })?;
-            routing_context
-                .set_dht_value(record.key.clone(), 0, data, None)
-                .await
-                .map_err(|e| MarketError::Dht(format!("Failed to set catalog value: {e}")))?;
-
-            info!(
-                "Added listing to catalog, now has {} listings",
-                catalog.listings.len()
-            );
-            Ok(())
-        }
-        .await;
-
-        routing_context
-            .close_dht_record(record.key.clone())
+        let data = catalog
+            .to_cbor()
+            .map_err(|e| MarketError::Serialization(format!("Failed to serialize catalog: {e}")))?;
+        handle
+            .set(0, data)
             .await
-            .ok();
-        result
+            .map_err(|e| MarketError::Dht(format!("Failed to set catalog value: {e}")))?;
+
+        info!(
+            "Added listing to catalog, now has {} listings",
+            catalog.listings.len()
+        );
+        Ok(())
     }
 
     // ── Discovery (all nodes) ────────────────────────────────────────
@@ -594,43 +584,22 @@ impl RegistryOperations {
     /// discovery.  When `false`, the local replica is returned directly (no
     /// network round-trip).
     pub async fn fetch_registry(&mut self, force_refresh: bool) -> MarketResult<MarketRegistry> {
-        if force_refresh {
-            if let Some(key) = &self.master_registry_key {
-                let key = key.clone();
-                let routing_context = self.dht.routing_context()?;
-                let lease = lease_record(&key).await;
-                let _ = routing_context
-                    .open_dht_record(key.clone(), Some(self.shared_keypair.clone()), None)
-                    .await
-                    .map_err(|e| {
-                        MarketError::Dht(format!("Failed to open registry record: {e}"))
-                    })?;
-
-                let get_result = routing_context
-                    .get_dht_value(key.clone(), 0, true)
-                    .await
-                    .map_err(|e| MarketError::Dht(format!("Failed to get registry value: {e}")));
-
-                routing_context.close_dht_record(key).await.ok();
-                drop(lease);
-
-                let data = get_result?.map(|v| v.data().to_vec());
-
-                if let Some(bytes) = data {
-                    if !bytes.is_empty() {
-                        match MarketRegistry::from_cbor(&bytes) {
-                            Ok(remote) => {
-                                debug!(
-                                    remote_sellers = remote.sellers.len(),
-                                    "Merged DHT registry into local replica"
-                                );
-                                self.local_registry.merge(&remote);
-                            }
-                            Err(e) => {
-                                warn!("Registry data corrupted, ignoring DHT read: {}", e);
-                            }
-                        }
+        if force_refresh && self.master_registry_key.is_some() {
+            let handle = self.master_registry().await?;
+            let value = handle
+                .get(0, true)
+                .await
+                .map_err(|e| MarketError::Dht(format!("Failed to get registry value: {e}")))?;
+            if let Some(v) = value.filter(|v| !v.data().is_empty()) {
+                match MarketRegistry::from_cbor(v.data()) {
+                    Ok(remote) => {
+                        debug!(
+                            remote_sellers = remote.sellers.len(),
+                            "Merged DHT registry into local replica"
+                        );
+                        self.local_registry.merge(&remote);
                     }
+                    Err(e) => warn!("Registry data corrupted, ignoring DHT read: {}", e),
                 }
             }
         }
@@ -640,35 +609,17 @@ impl RegistryOperations {
 
     /// Fetch a single seller's catalog from DHT.
     ///
-    /// If this is our own catalog, open with the owner keypair so the local
-    /// encrypted cache is readable. Other nodes open read-only (no keypair).
+    /// Our own catalog is read from the local copy (we are its only writer);
+    /// anyone else's is refreshed from the network.
     pub async fn fetch_seller_catalog(
         &self,
         catalog_key: &RecordKey,
     ) -> MarketResult<SellerCatalog> {
-        let routing_context = self.dht.routing_context()?;
-        let lease = lease_record(catalog_key).await;
-        let _ = routing_context
-            .open_dht_record(
-                catalog_key.clone(),
-                None,
-                crate::veilid::dht::read_only_open_options(),
-            )
-            .await
-            .map_err(|e| MarketError::Dht(format!("Failed to open catalog record: {e}")))?;
-
-        let get_result = routing_context
-            .get_dht_value(catalog_key.clone(), 0, true)
-            .await
-            .map_err(|e| MarketError::Dht(format!("Failed to get catalog value: {e}")));
-
-        routing_context
-            .close_dht_record(catalog_key.clone())
-            .await
-            .ok();
-        drop(lease);
-
-        let data = get_result?.map(|v| v.data().to_vec());
+        let own = self
+            .seller_catalog
+            .as_ref()
+            .is_some_and(|handle| handle.key() == catalog_key);
+        let data = self.dht.get_value_at_subkey(catalog_key, 0, !own).await?;
 
         match data {
             Some(bytes) if !bytes.is_empty() => match SellerCatalog::from_cbor(&bytes) {
@@ -1194,34 +1145,44 @@ mod tests {
         assert_ne!(keypair1.value().secret(), keypair2.value().secret());
     }
 
-    /// Helper: replicate the key derivation logic for testing without RegistryOperations.
-    fn compute_key_for_network(network_key: &str) -> RecordKey {
+    /// Veilid's record key derivation as of 0.5.x: BLAKE3("VLD0" || owner || schema).
+    /// Kept only here, as a golden value: the registry key must not move
+    /// across upgrades, or nodes would split onto different registries.
+    fn legacy_master_registry_key(network_key: &str) -> RecordKey {
+        use veilid_core::{BareOpaqueRecordKey, BareRecordKey};
         let keypair = derive_registry_keypair(network_key);
-        let owner_key: &[u8] = &keypair.value().key();
-        let schema_data: [u8; 6] = [b'D', b'F', b'L', b'T', 1, 0];
-
-        let mut hash_input = Vec::with_capacity(4 + owner_key.len() + schema_data.len());
-        hash_input.extend_from_slice(b"VLD0");
-        hash_input.extend_from_slice(owner_key);
-        hash_input.extend_from_slice(&schema_data);
-
-        let hash = blake3::hash(&hash_input);
-        let opaque = BareOpaqueRecordKey::new(hash.as_bytes());
+        let mut hash_input = b"VLD0".to_vec();
+        hash_input.extend_from_slice(&keypair.value().key());
+        hash_input.extend_from_slice(&[b'D', b'F', b'L', b'T', 1, 0]);
+        let opaque = BareOpaqueRecordKey::new(blake3::hash(&hash_input).as_bytes());
         RecordKey::new(CRYPTO_KIND_VLD0, BareRecordKey::new(opaque, None))
     }
 
-    #[test]
-    fn test_compute_master_registry_key_deterministic() {
-        let key1 = compute_key_for_network("test-network");
-        let key2 = compute_key_for_network("test-network");
-        assert_eq!(key1, key2);
+    #[tokio::test]
+    async fn master_registry_key_comes_from_veilid_and_is_stable() {
+        let veilid = crate::mocks::OfflineVeilid::start().await;
+        let ops = |net: &str| RegistryOperations::new(DHTOperations::new(veilid.api.clone()), net);
+        let a = ops("test-network").expected_master_registry_key();
+        assert_eq!(a, ops("test-network").expected_master_registry_key());
+        assert_ne!(a, ops("other-network").expected_master_registry_key());
+        assert_eq!(a, legacy_master_registry_key("test-network"));
+        assert!(a.encryption_key().is_none(), "registry must stay plaintext");
+        veilid.shutdown().await;
     }
 
-    #[test]
-    fn test_compute_master_registry_key_different_networks() {
-        let key1 = compute_key_for_network("network-a");
-        let key2 = compute_key_for_network("network-b");
-        assert_ne!(key1, key2);
+    #[tokio::test]
+    async fn set_master_registry_key_accepts_only_the_derived_key() {
+        let veilid = crate::mocks::OfflineVeilid::start().await;
+        let mut ops = RegistryOperations::new(DHTOperations::new(veilid.api.clone()), "unit");
+        assert!(!ops.set_master_registry_key(legacy_master_registry_key("other")));
+        assert_eq!(ops.master_registry_key(), None);
+        assert!(ops.set_master_registry_key(ops.expected_master_registry_key()));
+        assert_eq!(
+            ops.master_registry_key(),
+            Some(ops.expected_master_registry_key())
+        );
+        drop(ops);
+        veilid.shutdown().await;
     }
 
     #[test]
@@ -1384,6 +1345,108 @@ mod tests {
         let sellers = &ops.local_replica().sellers;
         assert_eq!(sellers.len(), 1);
         assert_eq!(sellers[0].catalog_key, "genuine-catalog");
+        drop(ops);
+        veilid.shutdown().await;
+    }
+
+    fn try_again() -> VeilidAPIError {
+        VeilidAPIError::TryAgain {
+            message: "offline".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_transient_retries_only_try_again() {
+        let mut calls = 0;
+        let ok = retry_transient(5, Duration::from_millis(1), || {
+            calls += 1;
+            let result = if calls < 3 {
+                Err(try_again())
+            } else {
+                Ok(calls)
+            };
+            async move { result }
+        })
+        .await;
+        assert_eq!(ok.unwrap(), 3);
+
+        let mut calls = 0;
+        let exhausted: VeilidAPIResult<()> = retry_transient(4, Duration::from_millis(1), || {
+            calls += 1;
+            async { Err(try_again()) }
+        })
+        .await;
+        assert!(matches!(exhausted, Err(VeilidAPIError::TryAgain { .. })));
+        assert_eq!(calls, 4);
+
+        let mut calls = 0;
+        let not_found: VeilidAPIResult<()> = retry_transient(4, Duration::from_millis(1), || {
+            calls += 1;
+            async {
+                Err(VeilidAPIError::key_not_found(
+                    legacy_master_registry_key("k").opaque(),
+                ))
+            }
+        })
+        .await;
+        assert!(matches!(not_found, Err(VeilidAPIError::KeyNotFound { .. })));
+        assert_eq!(calls, 1, "a definite answer is not retried");
+    }
+
+    /// Creating the registry through Veilid lands exactly on the derived key,
+    /// and the record stays open for later flushes.
+    #[tokio::test]
+    async fn create_master_registry_lands_on_the_derived_key() {
+        let veilid = crate::mocks::OfflineVeilid::start().await;
+        let dht = DHTOperations::new(veilid.api.clone());
+        let mut ops = RegistryOperations::new(dht.clone(), "create-unit");
+        let key = ops.create_master_registry().await.unwrap();
+        assert_eq!(key, ops.expected_master_registry_key());
+        assert_eq!(ops.master_registry_key(), Some(key.clone()));
+        assert!(dht.records().is_open(&key));
+        assert_eq!(
+            ops.ensure_master_registry().await.unwrap(),
+            key,
+            "known key short-circuits"
+        );
+
+        // A flush needs a fresh network read (offline: TryAgain), but must
+        // keep the record open and the local replica updated.
+        assert!(ops.register_route("node-a", vec![1, 2, 3]).await.is_err());
+        assert!(dht.records().is_open(&key));
+        assert_eq!(ops.fetch_registry(false).await.unwrap().routes.len(), 1);
+        drop(ops);
+        veilid.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn seller_catalog_reads_its_own_local_copy() {
+        let veilid = crate::mocks::OfflineVeilid::start().await;
+        let dht = DHTOperations::new(veilid.api.clone());
+        let mut ops = RegistryOperations::new(dht.clone(), "catalog-unit");
+
+        let listing = CatalogEntry {
+            listing_key: "lk".into(),
+            title: "t".into(),
+            reserve_price: 1,
+            auction_end: u64::MAX,
+        };
+        assert!(
+            ops.add_listing_to_catalog(listing.clone()).await.is_err(),
+            "no catalog yet"
+        );
+        let key = ops.get_or_create_seller_catalog("seller").await.unwrap();
+        assert_eq!(
+            ops.get_or_create_seller_catalog("seller").await.unwrap(),
+            key
+        );
+        assert!(dht.records().is_open(&key), "catalog stays open");
+        ops.add_listing_to_catalog(listing).await.unwrap();
+
+        let catalog = ops.fetch_seller_catalog(&key).await.unwrap();
+        assert_eq!(catalog.seller_pubkey, "seller");
+        assert_eq!(catalog.listings.len(), 1);
+        assert!(dht.records().is_open(&key), "a read does not close it");
         drop(ops);
         veilid.shutdown().await;
     }

@@ -1,9 +1,10 @@
 //! DHT storage abstraction for testable DHT operations.
 
 use async_trait::async_trait;
-use veilid_core::RecordKey;
+use veilid_core::{RecordKey, ValueSubkeyRangeSet};
 
 use crate::error::MarketResult;
+use crate::veilid::dht::DhtWatch;
 
 /// Maximum size for a single DHT value (32KB, matching Veilid's limit).
 pub const MAX_DHT_VALUE_SIZE: usize = 32 * 1024;
@@ -52,4 +53,17 @@ pub trait DhtStore: Send + Sync + Clone {
 
     /// Delete a DHT record.
     async fn delete_record(&self, key: &RecordKey) -> MarketResult<()>;
+
+    /// Subscribe to changes other nodes make to `subkeys` of a record.
+    ///
+    /// Follows Veilid's watch semantics: a node is not notified of its own
+    /// writes, a notification carries data for at most its first subkey
+    /// (`value: None` means "re-read"), and notifications may be coalesced
+    /// or missed, so consumers re-read on wake-up rather than trusting the
+    /// payload alone. Dropping the returned watch unsubscribes.
+    async fn watch_subkeys(
+        &self,
+        key: &RecordKey,
+        subkeys: ValueSubkeyRangeSet,
+    ) -> MarketResult<DhtWatch>;
 }
