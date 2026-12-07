@@ -12,6 +12,9 @@ use super::registry_types::{
 use crate::config::now_unix;
 use crate::error::{MarketError, MarketResult};
 
+/// Bound on compare-and-merge retries when flushing the shared master registry.
+const REGISTRY_FLUSH_MAX_ATTEMPTS: u32 = 5;
+
 /// Derive a deterministic VLD0 keypair from the network key.
 ///
 /// All nodes on the same network derive the same keypair, enabling any node
@@ -295,21 +298,38 @@ impl RegistryOperations {
             }
         }
 
-        let data = match merged
-            .to_cbor()
-            .map_err(|e| MarketError::Serialization(format!("Failed to serialize registry: {e}")))
-        {
-            Ok(d) => d,
-            Err(e) => {
-                routing_context.close_dht_record(registry_key).await.ok();
-                return Err(e);
+        // Compare-and-merge loop. Every node writes this subkey with the shared
+        // keypair, so concurrent flushes race at the same sequence number and the
+        // DHT keeps only one of them. set_dht_value reports that by returning the
+        // value the network kept; if it is not ours, merge it (G-Set, so nothing
+        // is lost) and write again. Ignoring it silently dropped other nodes'
+        // route/seller entries until their next periodic flush (~60s), leaving
+        // peers unable to reach a seller for whole auctions.
+        let write_result = async {
+            for attempt in 1..=REGISTRY_FLUSH_MAX_ATTEMPTS {
+                let data = merged.to_cbor().map_err(|e| {
+                    MarketError::Serialization(format!("Failed to serialize registry: {e}"))
+                })?;
+                let kept = routing_context
+                    .set_dht_value(registry_key.clone(), 0, data.clone(), None)
+                    .await
+                    .map_err(|e| MarketError::Dht(format!("Failed to write merged registry: {e}")))?;
+                match kept {
+                    None => return Ok(()),
+                    Some(v) if v.data() == data.as_slice() => return Ok(()),
+                    Some(v) => {
+                        debug!(attempt, "Registry write lost a race, merging and retrying");
+                        if let Ok(remote) = MarketRegistry::from_cbor(v.data()) {
+                            merged.merge(&remote);
+                        }
+                    }
+                }
             }
-        };
-
-        let write_result = routing_context
-            .set_dht_value(registry_key.clone(), 0, data, None)
-            .await
-            .map_err(|e| MarketError::Dht(format!("Failed to write merged registry: {e}")));
+            Err(MarketError::Dht(format!(
+                "Registry write kept losing to concurrent writers after {REGISTRY_FLUSH_MAX_ATTEMPTS} attempts"
+            )))
+        }
+        .await;
 
         routing_context.close_dht_record(registry_key).await.ok();
         write_result?;
