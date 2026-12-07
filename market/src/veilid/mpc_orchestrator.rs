@@ -22,6 +22,7 @@ use super::mpc_execution::{
     compile_mpc_program, parse_mpc_stderr_metrics, spawn_mpc_party, MpcCleanupGuard,
     MpcResultContract,
 };
+use super::mpc_route_watch::{PeerRouteChange, PeerRouteWatches};
 use super::mpc_routes::MpcRouteManager;
 pub(crate) use super::mpc_verification::VerificationState;
 use super::routing::{Backoff, RoutingContexts};
@@ -969,7 +970,49 @@ impl MpcOrchestrator {
         found
     }
 
+    /// Import the route announced by a watched peer, re-reading the DHT when
+    /// the notification did not carry the value.
+    async fn import_watched_route(
+        &self,
+        route_manager: &Arc<Mutex<MpcRouteManager>>,
+        change: &PeerRouteChange,
+        bid_record_keys: &HashMap<PublicKey, RecordKey>,
+    ) {
+        let blob = match change.decode_blob() {
+            Ok(Some(blob)) => Some(blob),
+            Ok(None) => match bid_record_keys.get(&change.bidder) {
+                Some(bid_key) => MpcRouteManager::read_route_from_dht(&self.dht, bid_key)
+                    .await
+                    .unwrap_or_else(|e| {
+                        debug!("DHT route re-read failed for {}: {}", change.bidder, e);
+                        None
+                    }),
+                None => None,
+            },
+            Err(e) => {
+                debug!("Bad watched route value for {}: {}", change.bidder, e);
+                None
+            }
+        };
+        let Some(blob) = blob else { return };
+        let result = route_manager
+            .lock()
+            .await
+            .register_route_announcement_from_blob(change.bidder.clone(), &blob)
+            .await;
+        match result {
+            Ok(true) => debug!("Got route for {} via DHT watch", change.bidder),
+            Ok(false) => {}
+            Err(e) => debug!("Watched route import failed for {}: {}", change.bidder, e),
+        }
+    }
+
     /// Phase 1: Wait for all parties' route announcements.
+    ///
+    /// Routes arrive by `app_message` broadcast or, for peers that publish
+    /// to their bid record, by DHT watch on its route subkey; a slow poll of
+    /// those records backs up lost notifications.  The watches live until
+    /// this returns.
     async fn collect_party_routes(
         &self,
         route_manager: &Arc<Mutex<MpcRouteManager>>,
@@ -979,6 +1022,15 @@ impl MpcOrchestrator {
         peer_route_blobs: &[(String, Vec<u8>)],
         bid_record_keys: &HashMap<PublicKey, RecordKey>,
     ) -> MarketResult<()> {
+        // Subscribe before the delay so no publish in between is missed.
+        let watch_targets: Vec<(PublicKey, RecordKey)> = bidders
+            .iter()
+            .enumerate()
+            .filter(|(party_id, _)| *party_id != my_party_id)
+            .filter_map(|(_, bidder)| Some((bidder.clone(), bid_record_keys.get(bidder)?.clone())))
+            .collect();
+        let mut route_watches = PeerRouteWatches::new(&self.dht, &watch_targets).await;
+
         // The seller (party 0) may take extra time to fetch bid records
         // from DHT before creating its MPC route, so allow initial delay.
         tokio::time::sleep(std::time::Duration::from_secs(
@@ -1001,6 +1053,10 @@ impl MpcOrchestrator {
             config::MPC_BARRIER_POLL_SECS,
         ));
         tick.tick().await; // consume the immediate first tick
+        let mut safety_poll = tokio::time::interval(std::time::Duration::from_secs(
+            config::MPC_ROUTE_SAFETY_POLL_SECS,
+        ));
+        safety_poll.tick().await;
 
         loop {
             let received = {
@@ -1023,6 +1079,16 @@ impl MpcOrchestrator {
 
             tokio::select! {
                 () = notify.notified() => continue,
+                change = route_watches.next() => {
+                    self.import_watched_route(route_manager, &change, bid_record_keys).await;
+                    continue;
+                }
+                _ = safety_poll.tick() => {
+                    // Backstop for lost watch notifications.
+                    self.poll_dht_for_peer_routes(route_manager, bidders, bid_record_keys, true)
+                        .await;
+                    continue;
+                }
                 _ = tick.tick() => {}
             }
 
@@ -1041,13 +1107,6 @@ impl MpcOrchestrator {
                     &self.signing_key,
                 )
                 .await?;
-            }
-
-            // DHT fallback: every 2nd tick, read missing parties' bid record
-            // subkey 1 for route blobs that app_message failed to deliver.
-            if rebroadcast_counter.is_multiple_of(2) {
-                self.poll_dht_for_peer_routes(route_manager, bidders, bid_record_keys, true)
-                    .await;
             }
         }
 

@@ -1,5 +1,6 @@
 //! Broadcast and registry announcement methods.
 
+use std::time::Duration;
 use tracing::{debug, info, warn};
 use veilid_core::{RecordKey, Target};
 
@@ -10,6 +11,19 @@ use crate::error::MarketResult;
 use super::super::bid_announcement::AuctionMessage;
 use crate::veilid::listing_ops::ListingOperations;
 use crate::veilid::peer_routes::send_via_peer_routes;
+
+/// Longest a broadcast trusts the local registry replica for peer routes
+/// before reading the master registry from the network.
+///
+/// The replica is refreshed whenever the registry is read (the GUI does so
+/// on every registry watch notification, with a 15 s fallback poll), so under
+/// normal operation it is much younger than this.  Peers publish their route
+/// once at startup and Veilid keeps it alive, so a route only goes bad when a
+/// peer restarts; a bound of the same order as the GUI fallback poll (and
+/// below the 45 s route-collection timeout) keeps broadcasts from acting on
+/// long-dead routes while still avoiding a network read per broadcast.  A
+/// broadcast that reaches nobody through cached routes forces a read anyway.
+const ROUTE_CACHE_MAX_AGE: Duration = Duration::from_secs(15);
 
 impl AuctionCoordinator {
     /// Broadcast our bid announcement to all known peers via AppMessage
@@ -176,31 +190,48 @@ impl AuctionCoordinator {
 
     /// Like [`Self::broadcast_message`], returning the node ids it reached.
     async fn broadcast_message_delivered(&self, data: &[u8]) -> MarketResult<Vec<String>> {
-        let route_blobs = {
+        let my_id = self.my_node_id.to_string();
+        let (mut route_blobs, mut from_network) = {
             let mut ops = self.registry_ops.lock().await;
-            ops.fetch_route_blobs(&self.my_node_id.to_string()).await?
+            ops.fetch_route_blobs_within(&my_id, ROUTE_CACHE_MAX_AGE)
+                .await?
         };
-
-        if route_blobs.is_empty() {
-            warn!("No peer route blobs in registry, nothing to broadcast");
-            return Ok(Vec::new());
-        }
 
         let routing_context = self.mpc.routing.control()?;
 
-        // Imported handles are shared with the MPC tunnel and route managers
-        // (a peer's MPC route is usually its broadcast route), so they are
-        // never released here; see `peer_routes`.
-        let delivered = send_via_peer_routes(&self.api, &route_blobs, "broadcast", |route_id| {
-            routing_context.app_call(Target::RouteId(route_id), data.to_vec())
-        })
-        .await;
+        loop {
+            if route_blobs.is_empty() {
+                warn!("No peer route blobs in registry, nothing to broadcast");
+                return Ok(Vec::new());
+            }
 
-        if delivered.is_empty() {
+            // Imported handles are shared with the MPC tunnel and route
+            // managers (a peer's MPC route is usually its broadcast route),
+            // so they are never released here; see `peer_routes`.
+            let delivered =
+                send_via_peer_routes(&self.api, &route_blobs, "broadcast", |route_id| {
+                    routing_context.app_call(Target::RouteId(route_id), data.to_vec())
+                })
+                .await;
+
+            if !delivered.is_empty() {
+                return Ok(delivered);
+            }
             warn!("Broadcast failed for all {} route blobs", route_blobs.len());
-        }
+            if from_network {
+                return Ok(delivered);
+            }
 
-        Ok(delivered)
+            // Cached routes may be stale: read the registry once and retry.
+            debug!("Broadcast reached no peers via cached routes; refreshing registry");
+            route_blobs = self
+                .registry_ops
+                .lock()
+                .await
+                .fetch_route_blobs(&my_id)
+                .await?;
+            from_network = true;
+        }
     }
 
     /// Broadcast a `SellerRegistration` to all peers.

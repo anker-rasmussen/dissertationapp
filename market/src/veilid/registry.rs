@@ -1,5 +1,5 @@
 use std::future::Future;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::FutureExt;
 use sha2::{Digest, Sha256};
@@ -121,6 +121,9 @@ pub struct RegistryOperations {
     seller_catalog: Option<RecordHandle>,
     /// Local G-Set replica rebuilt from DHT on startup; gossip fills gaps.
     local_registry: MarketRegistry,
+    /// When the replica last merged a read of the master registry record
+    /// (startup seed or [`Self::fetch_registry`] with `force_refresh`).
+    last_network_read: Option<Instant>,
 }
 
 impl RegistryOperations {
@@ -145,6 +148,7 @@ impl RegistryOperations {
             master_registry: None,
             seller_catalog: None,
             local_registry: MarketRegistry::default(),
+            last_network_read: None,
         }
     }
 
@@ -237,6 +241,7 @@ impl RegistryOperations {
                 info!("Opened existing master registry at: {}", key);
                 // Seed local replica from DHT
                 if let Ok(Some(v)) = handle.get(0, true).await {
+                    self.last_network_read = Some(Instant::now());
                     if let Ok(remote) = MarketRegistry::from_cbor(v.data()) {
                         self.local_registry.merge(&remote);
                         info!(
@@ -451,12 +456,38 @@ impl RegistryOperations {
         exclude_node_id: &str,
     ) -> MarketResult<Vec<(String, Vec<u8>)>> {
         let registry = self.fetch_registry(true).await?;
-        Ok(registry
+        Ok(Self::route_blobs(registry, exclude_node_id))
+    }
+
+    /// Like [`Self::fetch_route_blobs`], but served from the local replica
+    /// when it holds routes and last read the network at most `max_age` ago.
+    ///
+    /// Returns the blobs and whether the network was read.
+    pub async fn fetch_route_blobs_within(
+        &mut self,
+        exclude_node_id: &str,
+        max_age: Duration,
+    ) -> MarketResult<(Vec<(String, Vec<u8>)>, bool)> {
+        let stale = self.replica_is_stale(max_age);
+        let registry = self.fetch_registry(stale).await?;
+        Ok((Self::route_blobs(registry, exclude_node_id), stale))
+    }
+
+    /// Whether the replica has no routes or no network read within `max_age`.
+    fn replica_is_stale(&self, max_age: Duration) -> bool {
+        self.local_registry.routes.is_empty()
+            || self
+                .last_network_read
+                .is_none_or(|read| read.elapsed() > max_age)
+    }
+
+    fn route_blobs(registry: MarketRegistry, exclude_node_id: &str) -> Vec<(String, Vec<u8>)> {
+        registry
             .routes
             .into_iter()
             .filter(|r| r.node_id != exclude_node_id)
             .map(|r| (r.node_id, r.route_blob))
-            .collect())
+            .collect()
     }
 
     /// Resolve a seller's registered Ed25519 signing key from the master registry.
@@ -590,6 +621,7 @@ impl RegistryOperations {
                 .get(0, true)
                 .await
                 .map_err(|e| MarketError::Dht(format!("Failed to get registry value: {e}")))?;
+            self.last_network_read = Some(Instant::now());
             if let Some(v) = value.filter(|v| !v.data().is_empty()) {
                 match MarketRegistry::from_cbor(v.data()) {
                     Ok(remote) => {
@@ -1181,6 +1213,37 @@ mod tests {
             ops.master_registry_key(),
             Some(ops.expected_master_registry_key())
         );
+        drop(ops);
+        veilid.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn route_blobs_come_from_a_fresh_replica_without_a_network_read() {
+        let veilid = crate::mocks::OfflineVeilid::start().await;
+        let mut ops = RegistryOperations::new(DHTOperations::new(veilid.api.clone()), "unit");
+        let max_age = Duration::from_secs(15);
+
+        // Empty replica: always stale.
+        assert!(ops.replica_is_stale(max_age));
+
+        for (node_id, blob) in [("me", 1u8), ("peer", 2)] {
+            ops.local_registry.add_route(RouteEntry {
+                node_id: node_id.to_string(),
+                route_blob: vec![blob],
+                registered_at: 1,
+            });
+        }
+        // Routes but never read from the network: stale.
+        assert!(ops.replica_is_stale(max_age));
+
+        ops.last_network_read = Some(Instant::now());
+        assert!(!ops.replica_is_stale(max_age));
+        let (blobs, from_network) = ops.fetch_route_blobs_within("me", max_age).await.unwrap();
+        assert!(!from_network);
+        assert_eq!(blobs, vec![("peer".to_string(), vec![2])]);
+
+        ops.last_network_read = Instant::now().checked_sub(Duration::from_mins(1));
+        assert!(ops.replica_is_stale(max_age));
         drop(ops);
         veilid.shutdown().await;
     }
