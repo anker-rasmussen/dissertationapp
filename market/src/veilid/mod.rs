@@ -17,6 +17,7 @@ pub mod listing_ops;
 pub mod mpc;
 mod mpc_execution;
 pub mod mpc_orchestrator;
+pub mod mpc_route_watch;
 pub mod mpc_routes;
 mod mpc_verification;
 pub use mpc_verification::verify_commitment;

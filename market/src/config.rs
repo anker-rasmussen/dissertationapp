@@ -130,6 +130,13 @@ pub const MPC_POST_BARRIER_SETTLE_SECS: u64 = 2;
 /// Poll interval inside the readiness barrier loop.
 pub const MPC_BARRIER_POLL_SECS: u64 = 1;
 
+/// Safety-net interval for re-reading peers' route subkeys from the DHT.
+///
+/// Route discovery is driven by DHT watches; this
+/// poll only covers notifications that never arrive (watch not installed,
+/// lost update).
+pub const MPC_ROUTE_SAFETY_POLL_SECS: u64 = 10;
+
 /// Per-round timeout for MPC tunnel SYN/ACK (Ping round-trip).
 /// If a round fails, routes are restored and the next round begins.
 pub const MPC_SYN_ACK_ROUND_SECS: u64 = 5;
