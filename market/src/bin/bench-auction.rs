@@ -1164,10 +1164,11 @@ fn playground_veilid_server_path() -> PathBuf {
 }
 
 const PLAYGROUND_DATA_DIR: &str = "/tmp/veilid-playground-bench";
-/// Per-participant bound on the pre-trial route/peer-visibility wait.
+/// Per-participant bound on the wait for its own broadcast route.
 const WAIT_ROUTES_TIMEOUT_SECS: u64 = 60;
-/// Per-participant bound on the soft wait for a populated routing table.
-const NETWORK_SETTLE_TIMEOUT_SECS: u64 = 30;
+/// Per-participant bound on the soft settle wait (peer routes visible,
+/// populated routing table).
+const NETWORK_SETTLE_TIMEOUT_SECS: u64 = 45;
 const PLAYGROUND_BASE_PORT: u16 = 5150;
 
 /// Start playground devnet with the given number of nodes.
@@ -1794,17 +1795,11 @@ async fn run_auction_iteration(
             break 'trial;
         }
 
-        // Wait until every participant has a broadcast route and reads every
-        // other participant's route from the master registry; without that,
-        // announcements cannot reach everyone (hard requirement).
+        // Hard requirement: every participant has a broadcast route.
         eprintln!("[bench] Waiting for routes...");
-        let min_peers = participants.len() - 1;
         let mut wait_routes_failed = false;
         for p in &mut participants {
-            if let Err(e) = p
-                .wait_for_routes(WAIT_ROUTES_TIMEOUT_SECS, min_peers, 0)
-                .await
-            {
+            if let Err(e) = p.wait_for_routes(WAIT_ROUTES_TIMEOUT_SECS, 0, 0).await {
                 eprintln!("[bench] WaitForRoutes failed: {e}");
                 wait_routes_failed = true;
                 break;
@@ -1814,19 +1809,22 @@ async fn run_auction_iteration(
             row.failure_reason = Some(FailureReason::WaitRoutes.as_str().to_string());
             break 'trial;
         }
-        // Then give a participant that attached with a near-empty routing
-        // table (est. network size 0-4) time to fill it: such nodes stored and
-        // looked up records where peers could not find them (PlaceBid
-        // KeyNotFound, a bid missing from the seller's party set). Soft: if
-        // the estimate stays low the trial still runs, so the gate never turns
-        // a trial that might succeed into a failure.
+        // Settle (soft): give each participant time to read every other
+        // participant's route from the master registry and to estimate at
+        // least half the devnet. On a fresh devnet some (reader, record)
+        // pairs take tens of seconds to become visible, and a node that
+        // attached with a near-empty routing table needs time to fill it.
+        // A participant still short after NETWORK_SETTLE_TIMEOUT_SECS runs
+        // anyway (logged): the gate adds settle time, never failures, so the
+        // trial itself shows whether the missing visibility mattered.
+        let min_peers = participants.len() - 1;
         let min_network_size = devnet_nodes / 2;
         for p in &mut participants {
             if let Err(e) = p
                 .wait_for_routes(NETWORK_SETTLE_TIMEOUT_SECS, min_peers, min_network_size)
                 .await
             {
-                eprintln!("[bench] Proceeding with a sparse routing table: {e}");
+                eprintln!("[bench] Proceeding before settling: {e}");
             }
         }
         eprintln!("[bench] All routes ready");
