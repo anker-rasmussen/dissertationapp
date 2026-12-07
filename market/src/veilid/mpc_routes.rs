@@ -768,9 +768,12 @@ impl MpcRouteManager {
             my_route, self.party_id
         );
 
-        // Clear so create_route() will allocate a new one
+        // Clear so create_route() will allocate a new one.  The replacement
+        // is our own allocation even if the dead route was borrowed, so it
+        // must be released by this manager.
         self.my_route_id = None;
         self.my_route_blob = None;
+        self.borrowed_route = false;
 
         match self.create_route().await {
             Ok(new_id) => {
@@ -813,6 +816,29 @@ mod snapshot_tests {
             .await
             .is_none());
         assert!(mgr.get_my_route_blob().is_some());
+        drop(mgr);
+        veilid.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn dead_borrowed_route_replacement_is_owned() {
+        use crate::mocks::make_test_route_id;
+        let veilid = OfflineVeilid::start().await;
+        let mut mgr = MpcRouteManager::new(veilid.api.clone(), 0);
+        let borrowed = make_test_route_id(11);
+        mgr.use_existing_route(borrowed.clone(), vec![1, 2, 3]);
+        assert!(mgr.borrowed_route);
+
+        // The borrowed allocation died: whatever replaces it (an offline
+        // node cannot allocate one) is ours to release, not the coordinator's.
+        let _ = mgr
+            .handle_dead_own_route(std::slice::from_ref(&borrowed), &[])
+            .await;
+        assert!(!mgr.borrowed_route);
+        assert_ne!(
+            mgr.get_my_route_blob().map(|b| b.route_id.clone()),
+            Some(borrowed)
+        );
         drop(mgr);
         veilid.shutdown().await;
     }
