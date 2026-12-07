@@ -4,18 +4,19 @@
 //! bootstrap, port offsets, capability flags). [`DevNetConfig`] holds devnet parameters
 //! (network key, bootstrap IPs, port offset).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::error::{MarketError, MarketResult};
-use parking_lot::RwLock;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::{debug, error, info, warn};
 use veilid_core::{
-    api_startup, AttachmentState, VeilidAPI, VeilidConfig, VeilidConfigAddressType,
-    VeilidConfigCapabilities, VeilidConfigNetwork, VeilidConfigProtectedStore,
-    VeilidConfigProtocol, VeilidConfigRoutingTable, VeilidConfigTCP, VeilidConfigTableStore,
-    VeilidConfigUDP, VeilidConfigWS, VeilidUpdate, VEILID_CAPABILITY_SIGNAL,
+    api_startup, AttachmentState, UpdateCallback, VeilidAPI, VeilidAPIError, VeilidConfig,
+    VeilidConfigAddressType, VeilidConfigCapabilities, VeilidConfigNetwork,
+    VeilidConfigProtectedStore, VeilidConfigProtocol, VeilidConfigRoutingTable, VeilidConfigTCP,
+    VeilidConfigTableStore, VeilidConfigUDP, VeilidConfigWS, VeilidStateAttachment,
+    VeilidStateAttachmentCondition, VeilidUpdate, VEILID_CAPABILITY_SIGNAL,
     VEILID_CAPABILITY_VALIDATE_DIAL_INFO,
 };
 
@@ -72,7 +73,9 @@ impl DevNetConfig {
 /// coordinator to consume. Supports both public network and devnet configurations.
 pub struct VeilidNode {
     api: Option<VeilidAPI>,
-    state: Arc<RwLock<NodeState>>,
+    /// Latest connectivity snapshot, written by the update callback; a watch
+    /// channel so callers can await a state change instead of polling.
+    state: watch::Sender<NodeState>,
     data_dir: PathBuf,
     devnet_config: Option<DevNetConfig>,
     /// Whether to use insecure (unencrypted) protected storage.
@@ -81,17 +84,24 @@ pub struct VeilidNode {
     /// Ed25519 keypair used as this node's VLD0 Veilid identity *and* as the
     /// market signing key, so node ID == envelope signer (identity binding).
     identity: ed25519_dalek::SigningKey,
-    update_tx: mpsc::Sender<VeilidUpdate>,
-    update_rx: Option<mpsc::Receiver<VeilidUpdate>>,
+    /// Unbounded so the update callback never drops a `VeilidUpdate`: Veilid
+    /// calls it synchronously and cannot be back-pressured, and a dropped
+    /// `AppCall` leaves the remote peer waiting out its full RPC timeout.
+    update_tx: mpsc::UnboundedSender<VeilidUpdate>,
+    update_rx: Option<mpsc::UnboundedReceiver<VeilidUpdate>>,
 }
 
 impl VeilidNode {
     /// Create a new node with the given data directory and market configuration.
+    ///
+    /// The node gets a fresh random identity; chain
+    /// [`with_persistent_identity`](Self::with_persistent_identity) to reuse one
+    /// across runs.
     pub fn new(data_dir: PathBuf, config: &crate::config::MarketConfig) -> Self {
-        let (update_tx, update_rx) = mpsc::channel(config.update_channel_capacity);
+        let (update_tx, update_rx) = mpsc::unbounded_channel();
         Self {
             api: None,
-            state: Arc::new(RwLock::new(NodeState::default())),
+            state: watch::Sender::new(NodeState::default()),
             data_dir,
             devnet_config: None,
             insecure_storage: config.insecure_storage,
@@ -105,6 +115,22 @@ impl VeilidNode {
     /// to [`AuctionCoordinator::new`](crate::AuctionCoordinator::new).
     pub const fn identity_signing_key(&self) -> &ed25519_dalek::SigningKey {
         &self.identity
+    }
+
+    /// Load this node's identity from `<data_dir>/${IDENTITY_SEED_FILE}`,
+    /// creating it on first use, so the node ID survives restarts.
+    ///
+    /// The identity must be in the Veilid config before `api_startup`, so it
+    /// cannot live in Veilid's protected store (only reachable after startup);
+    /// it is a raw 32-byte Ed25519 seed in an owner-only (0600) file instead,
+    /// and a file other users can read or write is refused.
+    ///
+    /// [`IDENTITY_SEED_FILE`]: crate::config::IDENTITY_SEED_FILE
+    pub fn with_persistent_identity(mut self) -> MarketResult<Self> {
+        let path = self.data_dir.join(crate::config::IDENTITY_SEED_FILE);
+        self.identity = load_or_create_identity(&path)?;
+        info!("Using persistent node identity from {}", path.display());
+        Ok(self)
     }
 
     /// Configure this node to connect to the local devnet (requires LD_PRELOAD).
@@ -260,64 +286,7 @@ impl VeilidNode {
             ..Default::default()
         };
 
-        let state = self.state.clone();
-        let update_tx = self.update_tx.clone();
-
-        let update_callback = Arc::new(move |update: VeilidUpdate| {
-            // Forward update to channel for async processing
-            if let Err(e) = update_tx.try_send(update.clone()) {
-                tracing::warn!("Veilid update channel full, dropping update: {}", e);
-            }
-
-            // Update internal state synchronously
-            match &update {
-                VeilidUpdate::Network(network) => {
-                    let mut st = state.write();
-                    st.peer_count = network.peers.len();
-                    st.node_ids = network
-                        .node_ids
-                        .iter()
-                        .map(std::string::ToString::to_string)
-                        .collect();
-                    let peer_count = st.peer_count;
-                    let node_ids = st.node_ids.clone();
-                    drop(st);
-                    debug!(
-                        "Network update: {} peers, node_ids: {:?}",
-                        peer_count, node_ids
-                    );
-                }
-                VeilidUpdate::Attachment(attachment) => {
-                    let median_latency_ms = attachment.median_latency.map(|d| d.as_u64() / 1000);
-                    let mut s = state.write();
-                    s.is_attached = attachment.state.is_attached();
-                    s.attachment_state = attachment.state;
-                    s.reliable_peer_count = attachment.reliable_peer_count.as_u64();
-                    s.estimated_network_size = attachment.estimated_network_size.as_u64();
-                    s.median_latency_ms = median_latency_ms;
-                    drop(s);
-                    info!(
-                        "Attachment state: {:?} (reliable peers: {}, est. network size: {}, median latency: {})",
-                        attachment.state,
-                        attachment.reliable_peer_count,
-                        attachment.estimated_network_size,
-                        median_latency_ms.map_or_else(|| "n/a".to_string(), |ms| format!("{ms}ms")),
-                    );
-                }
-                VeilidUpdate::AppMessage(msg) => {
-                    debug!("Received app message: {} bytes", msg.message().len());
-                }
-                VeilidUpdate::RouteChange(change) => {
-                    warn!("Route change: {:?}", change);
-                }
-                VeilidUpdate::Shutdown => {
-                    info!("Veilid shutdown signal received");
-                }
-                _ => {
-                    debug!("Veilid update: {:?}", update);
-                }
-            }
-        });
+        let update_callback = update_callback(self.state.clone(), self.update_tx.clone());
 
         let api = api_startup(update_callback, config).await.map_err(|e| {
             error!("Veilid API startup failed: {:?}", e);
@@ -341,21 +310,69 @@ impl VeilidNode {
         Ok(())
     }
 
+    /// Detach from the network; detaching an already-detached node succeeds.
     pub async fn detach(&self) -> MarketResult<()> {
         let api = self
             .api
             .as_ref()
             .ok_or_else(|| MarketError::InvalidState("Veilid node not started".into()))?;
-        // Since Veilid 0.5.8, detach() on an already-detached node fails with
-        // "Not attached"; treat detaching as idempotent.
-        if api.get_state().await?.attachment.state.is_detached() {
-            debug!("Already detached from Veilid network");
-            return Ok(());
-        }
         debug!("Detaching from Veilid network...");
-        api.detach().await?;
-        debug!("Detached from network");
+        // Since Veilid 0.5.8, detach() on an already-detached node fails with
+        // "Not attached". Checking get_state() first would race with a
+        // concurrent detach, so call it and treat that error as success.
+        match api.detach().await {
+            Ok(()) => debug!("Detached from network"),
+            Err(e) if is_not_attached_error(&e) => debug!("Already detached from Veilid network"),
+            Err(e) => return Err(e.into()),
+        }
         Ok(())
+    }
+
+    /// Wait until the node is attached at any strength (the same test as
+    /// [`NodeState::is_attached`]), or until `timeout` elapses.
+    ///
+    /// Unlike Veilid's default condition, PublicInternet readiness is not
+    /// required: devnet nodes are usable as soon as they attach.
+    ///
+    /// # Errors
+    /// [`MarketError::Timeout`] once `timeout` elapses; other errors if the
+    /// node is not started or the API shuts down while waiting.
+    pub async fn wait_for_attachment(
+        &self,
+        timeout: Duration,
+    ) -> MarketResult<VeilidStateAttachment> {
+        let api = self
+            .api
+            .as_ref()
+            .ok_or_else(|| MarketError::InvalidState("Veilid node not started".into()))?;
+        api.wait_for_attachment_condition(Some(ATTACHED_ANY), Some(timeout))
+            .await
+            .map_err(|e| match e {
+                VeilidAPIError::Timeout => MarketError::Timeout(format!(
+                    "network attachment not reached within {}s",
+                    timeout.as_secs()
+                )),
+                e => e.into(),
+            })
+    }
+
+    /// Wait until the node state satisfies `pred`, or until `timeout` elapses.
+    ///
+    /// Returns the state that satisfied `pred`, or `None` on timeout. For
+    /// conditions Veilid's attachment state does not cover, such as a peer count.
+    pub async fn wait_for_state(
+        &self,
+        timeout: Duration,
+        mut pred: impl FnMut(&NodeState) -> bool,
+    ) -> Option<NodeState> {
+        let mut rx = self.state.subscribe();
+        // The sender lives in `self`, so wait_for cannot fail with RecvError.
+        let state = tokio::time::timeout(timeout, rx.wait_for(|s| pred(s)))
+            .await
+            .ok()?
+            .ok()
+            .map(|s| s.clone());
+        state
     }
 
     /// Detach from the network and shut down the Veilid API.
@@ -373,10 +390,10 @@ impl VeilidNode {
     }
 
     pub fn state(&self) -> NodeState {
-        self.state.read().clone()
+        self.state.borrow().clone()
     }
 
-    pub const fn take_update_receiver(&mut self) -> Option<mpsc::Receiver<VeilidUpdate>> {
+    pub const fn take_update_receiver(&mut self) -> Option<mpsc::UnboundedReceiver<VeilidUpdate>> {
         self.update_rx.take()
     }
 
@@ -389,10 +406,363 @@ impl VeilidNode {
     }
 }
 
+/// Any attached strength, like [`AttachmentState::is_attached`].
+const ATTACHED_ANY: VeilidStateAttachmentCondition = VeilidStateAttachmentCondition {
+    opt_min_state: Some(AttachmentState::AttachedWeak),
+    opt_max_state: None,
+    opt_public_internet_ready: None,
+    opt_local_network_ready: None,
+};
+
+/// Whether `e` is the error Veilid 0.5.8+ returns when detaching a node that
+/// is not attached.
+fn is_not_attached_error(e: &VeilidAPIError) -> bool {
+    matches!(e, VeilidAPIError::Generic { message } if message == "Not attached")
+}
+
+/// Build the Veilid update callback: record connectivity in `state` and
+/// forward every update, unmodified and in order, to `update_tx`.
+///
+/// Veilid invokes this synchronously from its own tasks, so it must not block;
+/// the unbounded channel lets it hand off without blocking or dropping.
+fn update_callback(
+    state: watch::Sender<NodeState>,
+    update_tx: mpsc::UnboundedSender<VeilidUpdate>,
+) -> UpdateCallback {
+    Arc::new(move |update: VeilidUpdate| {
+        match &update {
+            VeilidUpdate::Network(network) => {
+                let node_ids: Vec<String> = network
+                    .node_ids
+                    .iter()
+                    .map(std::string::ToString::to_string)
+                    .collect();
+                debug!(
+                    "Network update: {} peers, node_ids: {:?}",
+                    network.peers.len(),
+                    node_ids
+                );
+                state.send_modify(|st| {
+                    st.peer_count = network.peers.len();
+                    st.node_ids = node_ids;
+                });
+            }
+            VeilidUpdate::Attachment(attachment) => {
+                let median_latency_ms = attachment.median_latency.map(|d| d.as_u64() / 1000);
+                state.send_modify(|s| {
+                    s.is_attached = attachment.state.is_attached();
+                    s.attachment_state = attachment.state;
+                    s.reliable_peer_count = attachment.reliable_peer_count.as_u64();
+                    s.estimated_network_size = attachment.estimated_network_size.as_u64();
+                    s.median_latency_ms = median_latency_ms;
+                });
+                info!(
+                    "Attachment state: {:?} (reliable peers: {}, est. network size: {}, median latency: {})",
+                    attachment.state,
+                    attachment.reliable_peer_count,
+                    attachment.estimated_network_size,
+                    median_latency_ms.map_or_else(|| "n/a".to_string(), |ms| format!("{ms}ms")),
+                );
+            }
+            VeilidUpdate::AppMessage(msg) => {
+                debug!("Received app message: {} bytes", msg.message().len());
+            }
+            VeilidUpdate::RouteChange(change) => {
+                warn!("Route change: {:?}", change);
+            }
+            VeilidUpdate::Shutdown => {
+                info!("Veilid shutdown signal received");
+            }
+            _ => {
+                debug!("Veilid update: {:?}", update);
+            }
+        }
+        // Forward to the coordinator. Fails only once the receiver is gone
+        // (shutdown), when there is nobody left to deliver to.
+        if update_tx.send(update).is_err() {
+            debug!("Veilid update receiver closed, discarding update");
+        }
+    })
+}
+
+/// Load the Ed25519 seed at `path`, or generate one and save it there with
+/// owner-only permissions if the file does not exist.
+fn load_or_create_identity(path: &Path) -> MarketResult<ed25519_dalek::SigningKey> {
+    use std::io::{ErrorKind, Read, Write};
+
+    let open_err =
+        |e: std::io::Error| MarketError::Config(format!("identity file {}: {e}", path.display()));
+
+    match std::fs::File::open(path) {
+        Ok(mut f) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = f.metadata().map_err(open_err)?.permissions().mode();
+                if mode & 0o077 != 0 {
+                    return Err(MarketError::Config(format!(
+                        "identity file {} has mode {:o}; it must be readable by its owner only \
+                         (chmod 600)",
+                        path.display(),
+                        mode & 0o777
+                    )));
+                }
+            }
+            let mut seed = ed25519_dalek::SecretKey::default();
+            let mut extra = [0u8; 1];
+            f.read_exact(&mut seed).map_err(open_err)?;
+            if f.read(&mut extra).map_err(open_err)? != 0 {
+                return Err(MarketError::Config(format!(
+                    "identity file {} is longer than a 32-byte seed",
+                    path.display()
+                )));
+            }
+            Ok(ed25519_dalek::SigningKey::from_bytes(&seed))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir).map_err(open_err)?;
+            }
+            let key = ed25519_dalek::SigningKey::generate(&mut rand::thread_rng());
+            let mut options = std::fs::OpenOptions::new();
+            // create_new: never overwrite an identity another process just wrote.
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            let mut f = options.open(path).map_err(open_err)?;
+            f.write_all(key.as_bytes()).map_err(open_err)?;
+            f.sync_all().map_err(open_err)?;
+            info!(
+                "Generated new persistent node identity at {}",
+                path.display()
+            );
+            Ok(key)
+        }
+        Err(e) => Err(open_err(e)),
+    }
+}
+
 impl Drop for VeilidNode {
     fn drop(&mut self) {
         if self.api.is_some() {
             error!("VeilidNode dropped without calling shutdown()! This may cause resource leaks.");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use veilid_core::{OperationId, VeilidAppCall, VeilidAppMessage};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "market-node-test-{tag}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn attachment_update(state: AttachmentState) -> VeilidUpdate {
+        VeilidUpdate::Attachment(Box::new(VeilidStateAttachment {
+            state,
+            ..Default::default()
+        }))
+    }
+
+    /// Veilid can deliver far more updates than the old bounded channel held
+    /// (4096) before the consumer runs; every one, AppCalls included, must
+    /// arrive in order.
+    #[test]
+    fn update_callback_forwards_burst_without_dropping() {
+        const BURST: u64 = 20_000;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let callback = update_callback(watch::Sender::new(NodeState::default()), tx);
+
+        for i in 0..BURST {
+            let payload = i.to_le_bytes().to_vec();
+            callback(if i % 2 == 0 {
+                VeilidUpdate::AppCall(Box::new(VeilidAppCall::new(
+                    None,
+                    None,
+                    payload,
+                    OperationId::new(i),
+                )))
+            } else {
+                VeilidUpdate::AppMessage(Box::new(VeilidAppMessage::new(None, None, payload)))
+            });
+        }
+
+        for i in 0..BURST {
+            match rx.try_recv().expect("update dropped") {
+                VeilidUpdate::AppCall(call) => {
+                    assert_eq!(i % 2, 0);
+                    assert_eq!(call.id(), OperationId::new(i));
+                    assert_eq!(call.message(), i.to_le_bytes());
+                }
+                VeilidUpdate::AppMessage(msg) => {
+                    assert_eq!(i % 2, 1);
+                    assert_eq!(msg.message(), i.to_le_bytes());
+                }
+                other => panic!("unexpected update {other:?}"),
+            }
+        }
+        assert!(rx.try_recv().is_err(), "no extra updates");
+    }
+
+    #[test]
+    fn update_callback_survives_closed_receiver() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let state = watch::Sender::new(NodeState::default());
+        let callback = update_callback(state.clone(), tx);
+        drop(rx);
+        callback(attachment_update(AttachmentState::AttachedFair));
+        assert!(
+            state.borrow().is_attached,
+            "state still tracked after shutdown"
+        );
+    }
+
+    #[test]
+    fn update_callback_tracks_attachment_state() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let state = watch::Sender::new(NodeState::default());
+        let callback = update_callback(state.clone(), tx);
+
+        callback(attachment_update(AttachmentState::AttachedGood));
+        assert!(state.borrow().is_attached);
+        assert_eq!(
+            state.borrow().attachment_state,
+            AttachmentState::AttachedGood
+        );
+
+        callback(attachment_update(AttachmentState::Detached));
+        assert!(!state.borrow().is_attached);
+    }
+
+    #[tokio::test]
+    async fn wait_for_state_wakes_on_update_and_times_out() {
+        let mut node = VeilidNode::new(temp_dir("wait"), &crate::config::MarketConfig::default());
+        let rx = node.take_update_receiver();
+        let callback = update_callback(node.state.clone(), node.update_tx.clone());
+
+        assert!(node
+            .wait_for_state(Duration::from_millis(20), |s| s.is_attached)
+            .await
+            .is_none());
+
+        let fire = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            callback(attachment_update(AttachmentState::AttachedWeak));
+        });
+        let state = node
+            .wait_for_state(Duration::from_secs(5), |s| s.is_attached)
+            .await
+            .expect("attachment observed");
+        assert_eq!(state.attachment_state, AttachmentState::AttachedWeak);
+        fire.await.unwrap();
+        drop(rx);
+    }
+
+    #[test]
+    fn attached_any_matches_node_state_is_attached() {
+        for state in [
+            AttachmentState::Detached,
+            AttachmentState::Attaching,
+            AttachmentState::AttachedWeak,
+            AttachmentState::AttachedFull,
+            AttachmentState::AttachedFair,
+            AttachmentState::AttachedGood,
+            AttachmentState::AttachedStrong,
+            AttachmentState::Detaching,
+        ] {
+            let attachment = VeilidStateAttachment {
+                state,
+                ..Default::default()
+            };
+            assert_eq!(
+                ATTACHED_ANY.is_satisfied_by(&attachment),
+                state.is_attached(),
+                "{state:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn not_attached_error_is_recognised() {
+        assert!(is_not_attached_error(&VeilidAPIError::generic(
+            "Not attached"
+        )));
+        assert!(!is_not_attached_error(&VeilidAPIError::generic(
+            "Already attached"
+        )));
+        assert!(!is_not_attached_error(&VeilidAPIError::Timeout));
+    }
+
+    #[test]
+    fn persistent_identity_is_created_owner_only_and_reloaded() {
+        let dir = temp_dir("identity");
+        let path = dir.join(crate::config::IDENTITY_SEED_FILE);
+
+        let first = load_or_create_identity(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), first.as_bytes());
+
+        let second = load_or_create_identity(&path).unwrap();
+        assert_eq!(first.as_bytes(), second.as_bytes());
+
+        let node = VeilidNode::new(dir.clone(), &crate::config::MarketConfig::default())
+            .with_persistent_identity()
+            .unwrap();
+        assert_eq!(node.identity_signing_key().as_bytes(), first.as_bytes());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn fresh_identity_by_default() {
+        let config = crate::config::MarketConfig::default();
+        let a = VeilidNode::new(temp_dir("fresh"), &config);
+        let b = VeilidNode::new(temp_dir("fresh"), &config);
+        assert_ne!(
+            a.identity_signing_key().as_bytes(),
+            b.identity_signing_key().as_bytes()
+        );
+    }
+
+    #[test]
+    fn persistent_identity_rejects_bad_files() {
+        let dir = temp_dir("identity-bad");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(crate::config::IDENTITY_SEED_FILE);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&path, [7u8; 32]).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(
+                load_or_create_identity(&path).is_err(),
+                "group/world-readable"
+            );
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(load_or_create_identity(&path).is_ok());
+        }
+
+        for len in [31, 33] {
+            std::fs::write(&path, vec![7u8; len]).unwrap();
+            assert!(load_or_create_identity(&path).is_err(), "{len}-byte file");
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

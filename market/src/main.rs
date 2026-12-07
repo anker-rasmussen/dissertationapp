@@ -174,6 +174,15 @@ fn main() -> MarketResult<()> {
                 VeilidNode::new(data_dir, &config)
                     .with_devnet(DevNetConfig::from_market_config(&config))
             };
+            if config::persist_identity_enabled() {
+                node = match node.with_persistent_identity() {
+                    Ok(node) => node,
+                    Err(e) => {
+                        error!("Failed to load persistent node identity: {e}");
+                        return;
+                    }
+                };
+            }
 
             if let Err(e) = node.start().await {
                 error!("Failed to start Veilid node: {}", e);
@@ -192,28 +201,41 @@ fn main() -> MarketResult<()> {
             // Devnet regular nodes can take ~2 minutes to bootstrap, so allow
             // up to 180s for attachment.
             info!("Waiting for network to stabilize...");
-            let mut retries = 0;
             let max_wait_secs = config.max_attachment_wait_secs;
-            loop {
-                let state = node.state();
-                if state.is_attached {
-                    info!("Node attached and ready (after {}s)", retries);
-                    break;
+            let max_wait = std::time::Duration::from_secs(max_wait_secs);
+            // Wake every 30s only to log progress; attachment ends the wait at once.
+            let progress_interval = std::time::Duration::from_secs(30);
+            let started = std::time::Instant::now();
+            let attached = loop {
+                let remaining = max_wait.saturating_sub(started.elapsed());
+                let slice = remaining.min(progress_interval);
+                match node.wait_for_attachment(slice).await {
+                    Ok(_) => break Ok(()),
+                    Err(MarketError::Timeout(_)) if slice < remaining => {
+                        let waited = started.elapsed().as_secs();
+                        warn!("Still waiting for attachment ({waited}s / {max_wait_secs}s)...");
+                    }
+                    Err(e) => break Err(e),
                 }
-                retries += 1;
-                if retries > max_wait_secs {
-                    error!(
-                        "Timeout waiting for network attachment after {max_wait_secs}s, giving up"
-                    );
+            };
+            match attached {
+                Ok(()) => info!(
+                    "Node attached and ready (after {}s)",
+                    started.elapsed().as_secs()
+                ),
+                Err(e) => {
+                    if matches!(e, MarketError::Timeout(_)) {
+                        error!(
+                            "Timeout waiting for network attachment after {max_wait_secs}s, giving up"
+                        );
+                    } else {
+                        error!("Failed waiting for network attachment: {e}");
+                    }
                     if let Err(e) = node.shutdown().await {
                         tracing::error!("Failed to shutdown Veilid node: {}", e);
                     }
                     return;
                 }
-                if retries % 30 == 0 {
-                    warn!("Still waiting for attachment ({retries}s / {max_wait_secs}s)...");
-                }
-                tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
             }
 
             // Initialize auction coordinator
