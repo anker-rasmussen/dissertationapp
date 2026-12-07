@@ -2,7 +2,7 @@ use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
 use veilid_core::{
     BareKeyPair, BareOpaqueRecordKey, BarePublicKey, BareRecordKey, BareSecretKey, DHTSchema,
-    KeyPair, RecordKey, CRYPTO_KIND_VLD0,
+    KeyPair, RecordKey, VeilidAPIError, CRYPTO_KIND_VLD0,
 };
 
 use super::dht::{lease_record, DHTOperations, OwnedDHTRecord};
@@ -11,6 +11,10 @@ use super::registry_types::{
 };
 use crate::config::now_unix;
 use crate::error::{MarketError, MarketResult};
+
+/// How long `ensure_master_registry` waits for the network to come online
+/// (open returns TryAgain) before giving up instead of creating the record.
+const MASTER_REGISTRY_OPEN_OFFLINE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Bound on compare-and-merge retries when flushing the shared master registry.
 const REGISTRY_FLUSH_MAX_ATTEMPTS: u32 = 5;
@@ -170,42 +174,64 @@ impl RegistryOperations {
         let routing_context = self.dht.routing_context()?;
 
         let lease = lease_record(&expected_key).await;
-        match routing_context
-            .open_dht_record(
-                expected_key.clone(),
-                Some(self.shared_keypair.clone()),
-                None,
-            )
-            .await
-        {
-            Ok(_) => {
-                info!("Opened existing master registry at: {}", expected_key);
-                self.master_registry_key = Some(expected_key.clone());
+        let started = std::time::Instant::now();
+        loop {
+            let open_result = routing_context
+                .open_dht_record(
+                    expected_key.clone(),
+                    Some(self.shared_keypair.clone()),
+                    None,
+                )
+                .await;
+            match open_result {
+                Ok(_) => {
+                    info!("Opened existing master registry at: {}", expected_key);
+                    self.master_registry_key = Some(expected_key.clone());
 
-                // Seed local replica from DHT
-                if let Ok(Some(v)) = routing_context
-                    .get_dht_value(expected_key.clone(), 0, true)
-                    .await
-                {
-                    if !v.data().is_empty() {
-                        if let Ok(remote) = MarketRegistry::from_cbor(v.data()) {
-                            self.local_registry.merge(&remote);
-                            info!(
-                                sellers = self.local_registry.sellers.len(),
-                                "Seeded local replica from DHT"
-                            );
+                    // Seed local replica from DHT
+                    if let Ok(Some(v)) = routing_context
+                        .get_dht_value(expected_key.clone(), 0, true)
+                        .await
+                    {
+                        if !v.data().is_empty() {
+                            if let Ok(remote) = MarketRegistry::from_cbor(v.data()) {
+                                self.local_registry.merge(&remote);
+                                info!(
+                                    sellers = self.local_registry.sellers.len(),
+                                    "Seeded local replica from DHT"
+                                );
+                            }
                         }
                     }
-                }
 
-                routing_context
-                    .close_dht_record(expected_key.clone())
-                    .await
-                    .ok();
-                return Ok(expected_key);
-            }
-            Err(e) => {
-                debug!("Master registry not in local store, will create: {}", e);
+                    routing_context
+                        .close_dht_record(expected_key.clone())
+                        .await
+                        .ok();
+                    return Ok(expected_key);
+                }
+                // Only a definite "no such record on the network" may create it.
+                // Before PublicInternet is ready the open fails with TryAgain
+                // ("offline"); creating then writes an empty seq-0 registry
+                // offline, and that node never converged with everyone else's
+                // registry: it saw no peers' routes and no peer saw its route, so
+                // it missed every announcement (bench: place_bid KeyNotFound,
+                // excluded bidders, key_delivery failures on cold devnets).
+                Err(VeilidAPIError::TryAgain { message })
+                    if started.elapsed() < MASTER_REGISTRY_OPEN_OFFLINE_WAIT =>
+                {
+                    debug!("Master registry open deferred (network not ready): {message}");
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
+                Err(VeilidAPIError::KeyNotFound { .. }) => {
+                    debug!("Master registry not found on the network, will create");
+                    break;
+                }
+                Err(e) => {
+                    return Err(MarketError::Dht(format!(
+                        "Failed to open master registry {expected_key}: {e}"
+                    )));
+                }
             }
         }
         // create_master_registry takes the same lease
@@ -385,6 +411,11 @@ impl RegistryOperations {
 
     /// Register (or update) this node's broadcast route via local-replica merge.
     pub async fn register_route(&mut self, node_id: &str, route_blob: Vec<u8>) -> MarketResult<()> {
+        // The startup open may have given up (network not ready); retry it
+        // here rather than fail every flush with "key not known yet".
+        if self.master_registry_key.is_none() {
+            let _ = self.ensure_master_registry().await?;
+        }
         self.local_registry.add_route(RouteEntry {
             node_id: node_id.to_string(),
             route_blob,
