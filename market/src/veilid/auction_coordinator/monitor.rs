@@ -2,15 +2,28 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
-use veilid_core::{PrivateSpec, RecordKey, RouteId, Sequencing, Stability, CRYPTO_KIND_VLD0};
+use veilid_core::{
+    PrivateSpec, RecordKey, RouteId, Sequencing, Stability, ValueSubkeyRangeSet, CRYPTO_KIND_VLD0,
+};
 
 use super::broadcast_route::{should_allocate, RouteChangeOutcome};
+use super::wake::ChangeWaker;
 use super::AuctionCoordinator;
-use crate::config;
+use crate::config::{self, subkeys};
 use crate::error::{MarketError, MarketResult};
-use crate::marketplace::PublicListing;
+use crate::marketplace::{BidIndex, PublicListing};
 use crate::veilid::peer_routes::allocate_own_route;
+
+/// Safety-net re-read interval while a DHT watch is installed (0.5.8
+/// watches can lag on small networks, and never report our own writes).
+const WATCH_FALLBACK_POLL: Duration = Duration::from_secs(5);
+/// Re-read interval when no watch could be installed.
+const UNWATCHED_POLL: Duration = Duration::from_secs(1);
+/// With enough bids to run an auction, how long a quiet spell (no new
+/// announcement) must last before the bid set counts as stable.
+const STABLE_QUIET: Duration = Duration::from_secs(1);
 
 impl AuctionCoordinator {
     /// Handle `VeilidUpdate::RouteChange`: drop a dead broadcast route (the
@@ -288,6 +301,12 @@ impl AuctionCoordinator {
                         Ok(()) => {
                             auction_retries.remove(&key);
                             monitor_self.logic.unwatch_listing(&key).await;
+                            // The seller's app_call normally delivers our key;
+                            // if it does not, fetch the sealed copy it
+                            // published to the listing.
+                            if monitor_self.mpc.is_expected_winner(&key).await {
+                                monitor_self.spawn_sealed_key_recovery(key.clone());
+                            }
                         }
                         Err(e) => {
                             error!(
@@ -334,47 +353,7 @@ impl AuctionCoordinator {
         // existed when the bid was placed).
         self.retry_pending_bid_announcements().await;
 
-        // Discover bids with stabilization, keeping polling for a few seconds
-        // so that late-arriving bid announcements are picked up.
-        let bid_index = {
-            let stabilization_secs = config::BID_DISCOVERY_STABILIZATION_SECS;
-            let start = std::time::Instant::now();
-
-            let local = self.logic.get_bid_announcements(listing_key).await;
-            let mut best = self
-                .mpc
-                .discover_bids_from_storage(listing_key, local.as_ref())
-                .await?;
-
-            while start.elapsed().as_secs() < stabilization_secs {
-                tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
-
-                // Re-read local announcements each iteration (new ones may arrive).
-                let local = self.logic.get_bid_announcements(listing_key).await;
-                match self
-                    .mpc
-                    .discover_bids_from_storage(listing_key, local.as_ref())
-                    .await
-                {
-                    Ok(fresh) if fresh.bids.len() > best.bids.len() => {
-                        info!(
-                            "Bid stabilization: {} → {} bids after {:?}",
-                            best.bids.len(),
-                            fresh.bids.len(),
-                            start.elapsed()
-                        );
-                        best = fresh;
-                    }
-                    // If we already have >= 2 parties and count is stable, stop early.
-                    Ok(_) if best.bids.len() >= 2 => break,
-                    Ok(_) => {}
-                    Err(e) => {
-                        debug!("Bid stabilization DHT read error: {}, retrying", e);
-                    }
-                }
-            }
-            best
-        };
+        let bid_index = self.stabilize_bids(listing_key).await?;
 
         // Ensure we have a broadcast route published before MPC route exchange.
         // Avoid forced re-allocation here to reduce route churn during exchange.
@@ -382,41 +361,10 @@ impl AuctionCoordinator {
             warn!("Failed to create broadcast route before MPC: {}", e);
         }
 
-        // Fetch peer route blobs for MPC route broadcasting, waiting briefly for
-        // peers to publish routes so party 0 doesn't start with an empty view.
         let expected_peer_routes = bid_index.bids.len().saturating_sub(1);
-        let start = std::time::Instant::now();
-        let max_wait = std::time::Duration::from_secs(config::PEER_ROUTE_WAIT_SECS);
-        let peer_route_blobs = loop {
-            let blobs = {
-                let mut ops = self.registry_ops.lock().await;
-                ops.fetch_route_blobs(&self.my_node_id.to_string())
-                    .await
-                    .unwrap_or_default()
-            };
-
-            let found = blobs.len();
-            if found >= expected_peer_routes {
-                info!(
-                    "Found {found}/{expected_peer_routes} peer route blobs before MPC for listing {}",
-                    listing_key
-                );
-                break blobs;
-            }
-
-            if start.elapsed() >= max_wait {
-                warn!(
-                    "Proceeding with {found}/{expected_peer_routes} peer route blobs after {:?} wait for listing {}",
-                    max_wait, listing_key
-                );
-                break blobs;
-            }
-
-            tokio::time::sleep(tokio::time::Duration::from_secs(
-                config::WINNER_REVEAL_RETRY_SECS,
-            ))
+        let peer_route_blobs = self
+            .wait_for_peer_routes(listing_key, expected_peer_routes)
             .await;
-        };
 
         // Lend our broadcast route to the MPC session as its receive route.
         // The route manager marks it as "borrowed" so it never releases it;
@@ -438,5 +386,124 @@ impl AuctionCoordinator {
                 broadcast_route.as_ref(),
             )
             .await
+    }
+
+    /// Discover the listing's bids, re-reading for up to
+    /// [`config::BID_DISCOVERY_STABILIZATION_SECS`] so late announcements
+    /// are picked up.
+    ///
+    /// Re-reads when the listing's announcement subkey changes or we receive
+    /// an announcement ourselves, else every [`WATCH_FALLBACK_POLL`]
+    /// (every [`UNWATCHED_POLL`] without a watch).  Once at least two bids
+    /// are known it re-reads after a [`STABLE_QUIET`] window at the latest
+    /// and stops as soon as a re-read finds nothing new.
+    async fn stabilize_bids(&self, listing_key: &RecordKey) -> MarketResult<BidIndex> {
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(config::BID_DISCOVERY_STABILIZATION_SECS);
+        // Subscribe before the first read so no change slips in between.
+        let mut waker = ChangeWaker::watching(
+            &self.dht,
+            listing_key,
+            ValueSubkeyRangeSet::single(subkeys::BID_ANNOUNCEMENTS),
+        )
+        .await
+        .with_signal(self.bid_announced.subscribe());
+
+        let local = self.logic.get_bid_announcements(listing_key).await;
+        let mut best = self
+            .mpc
+            .discover_bids_from_storage(listing_key, local.as_ref())
+            .await?;
+
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let pause = if best.bids.len() >= 2 {
+                STABLE_QUIET
+            } else if waker.is_watching() {
+                WATCH_FALLBACK_POLL
+            } else {
+                UNWATCHED_POLL
+            };
+            waker.wait(pause.min(remaining)).await;
+
+            let local = self.logic.get_bid_announcements(listing_key).await;
+            match self
+                .mpc
+                .discover_bids_from_storage(listing_key, local.as_ref())
+                .await
+            {
+                Ok(fresh) if fresh.bids.len() > best.bids.len() => {
+                    info!(
+                        "Bid stabilization: {} → {} bids after {:?}",
+                        best.bids.len(),
+                        fresh.bids.len(),
+                        start.elapsed()
+                    );
+                    best = fresh;
+                }
+                // At least two parties and nothing new: stable.
+                Ok(_) if best.bids.len() >= 2 => break,
+                Ok(_) => {}
+                Err(e) => debug!("Bid stabilization DHT read error: {}, retrying", e),
+            }
+        }
+        Ok(best)
+    }
+
+    /// Fetch peer route blobs for MPC route broadcasting, waiting up to
+    /// [`config::PEER_ROUTE_WAIT_SECS`] for `expected` peers to publish
+    /// theirs so party 0 doesn't start with an empty view.
+    ///
+    /// Re-reads the master registry when it changes, else every
+    /// [`WATCH_FALLBACK_POLL`] (every [`UNWATCHED_POLL`] without a watch),
+    /// and once more at the deadline.
+    async fn wait_for_peer_routes(
+        &self,
+        listing_key: &RecordKey,
+        expected: usize,
+    ) -> Vec<(String, Vec<u8>)> {
+        let max_wait = Duration::from_secs(config::PEER_ROUTE_WAIT_SECS);
+        let deadline = Instant::now() + max_wait;
+        let registry = self.registry_ops.lock().await.master_registry_key();
+        let mut waker = match registry {
+            Some(key) => ChangeWaker::watching(&self.dht, &key, ValueSubkeyRangeSet::full()).await,
+            None => ChangeWaker::default(),
+        };
+        let poll = if waker.is_watching() {
+            WATCH_FALLBACK_POLL
+        } else {
+            UNWATCHED_POLL
+        };
+
+        loop {
+            let blobs = self
+                .registry_ops
+                .lock()
+                .await
+                .fetch_route_blobs(&self.my_node_id.to_string())
+                .await
+                .unwrap_or_default();
+
+            let found = blobs.len();
+            if found >= expected {
+                info!(
+                    "Found {found}/{expected} peer route blobs before MPC for listing {}",
+                    listing_key
+                );
+                return blobs;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                warn!(
+                    "Proceeding with {found}/{expected} peer route blobs after {:?} wait for listing {}",
+                    max_wait, listing_key
+                );
+                return blobs;
+            }
+            waker.wait(poll.min(remaining)).await;
+        }
     }
 }

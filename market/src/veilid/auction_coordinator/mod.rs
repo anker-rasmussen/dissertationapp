@@ -6,7 +6,7 @@
 //! to that layer.
 
 use ed25519_dalek::SigningKey;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -34,6 +34,7 @@ mod broadcast_route;
 mod handlers;
 mod monitor;
 mod signing;
+mod wake;
 
 /// An MPC signal received before the listing was watched.
 pub(super) enum BufferedMpcSignal {
@@ -111,6 +112,12 @@ pub struct AuctionCoordinator {
     /// only one `handle_bid_announcement` / `add_own_bid_to_registry` write
     /// is in-flight at a time.
     pub(super) bid_registry_lock: Mutex<()>,
+    /// Sent after every bid announcement we receive, waking bid
+    /// stabilization (a seller hears of bids before its DHT copy changes,
+    /// and Veilid never notifies a node of its own writes).
+    pub(super) bid_announced: tokio::sync::watch::Sender<()>,
+    /// Listings with a sealed-key recovery task running (one per listing).
+    pub(super) key_recoveries: parking_lot::Mutex<HashSet<RecordKey>>,
     /// Token used to signal graceful shutdown of background tasks.
     pub(super) shutdown: CancellationToken,
     /// Handle for the background monitoring task.
@@ -182,6 +189,8 @@ impl AuctionCoordinator {
             bid_registry_lock: Mutex::new(()),
             broadcast_route: Mutex::default(),
             buffered_mpc_signals: Mutex::new(HashMap::new()),
+            bid_announced: tokio::sync::watch::Sender::new(()),
+            key_recoveries: parking_lot::Mutex::default(),
             shutdown,
             monitor_handle: std::sync::Mutex::new(None),
         }
@@ -264,8 +273,11 @@ impl AuctionCoordinator {
                 bid_record_key,
                 timestamp,
             } => {
-                self.handle_bid_announcement(listing_key, bidder, bid_record_key, timestamp, signer)
-                    .await
+                let handled = self
+                    .handle_bid_announcement(listing_key, bidder, bid_record_key, timestamp, signer)
+                    .await;
+                self.bid_announced.send_replace(());
+                handled
             }
             AuctionMessage::WinnerDecryptionRequest {
                 listing_key,
@@ -846,7 +858,8 @@ impl AuctionCoordinator {
         .ok()
     }
 
-    /// Dispatch a single Veilid update (AppMessage, AppCall, RouteChange).
+    /// Dispatch a single Veilid update (AppMessage, AppCall, RouteChange,
+    /// ValueChange).
     ///
     /// Handles the full lifecycle including `app_call_reply` for AppCall.
     /// Both `main.rs` and `market-headless` call this to avoid duplicating
@@ -909,6 +922,11 @@ impl AuctionCoordinator {
                     change.dead_remote_routes.clone(),
                 )
                 .await;
+            }
+            // Non-blocking: fans out to watch subscribers and spawns any
+            // re-arming of a dead watch.
+            veilid_core::VeilidUpdate::ValueChange(change) => {
+                self.dht.handle_value_change(&change);
             }
             _ => {}
         }

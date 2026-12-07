@@ -1,9 +1,11 @@
 //! Auction message handlers for each `AuctionMessage` variant.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
-use veilid_core::{PublicKey, RecordKey, RouteBlob};
+use veilid_core::{PublicKey, RecordKey, RouteBlob, ValueSubkeyRangeSet};
 
+use super::wake::ChangeWaker;
 use super::{AuctionCoordinator, BufferedMpcSignal};
 use crate::config::{now_unix, subkeys};
 use crate::error::{MarketError, MarketResult};
@@ -17,6 +19,15 @@ use super::super::listing_ops::ListingOperations;
 use super::super::mpc_orchestrator::{AuctionPhase, MpcOrchestrator};
 use super::super::registry::RegistryOperations;
 use tokio::sync::Mutex;
+
+/// How long the expected winner waits for the seller's app_call to deliver
+/// the content key before also watching the listing for the sealed copy.
+const KEY_RECOVERY_GRACE: Duration = Duration::from_secs(5);
+/// How long, after the grace period, the winner waits for the sealed copy
+/// (the seller publishes it only after verifying our reveal).
+const KEY_RECOVERY_TIMEOUT: Duration = Duration::from_mins(2);
+/// Safety-net re-read interval while watching for the sealed copy.
+const KEY_RECOVERY_FALLBACK_POLL: Duration = Duration::from_secs(10);
 
 impl AuctionCoordinator {
     pub(super) async fn handle_bid_announcement(
@@ -221,35 +232,104 @@ impl AuctionCoordinator {
     /// listing's [`subkeys::SEALED_CONTENT_KEY`] when the app_call never
     /// arrived (route died, winner was offline).
     ///
-    /// Polls the DHT a bounded number of times and stops early once the key is
-    /// held.  Returns whether we hold the content key afterwards.
+    /// Reads the subkey whenever it changes (DHT watch), at least every
+    /// [`key_delivery::SEALED_KEY_POLL_INTERVAL`], for up to
+    /// `SEALED_KEY_POLL_ATTEMPTS` intervals, and stops early once the key
+    /// is held.  Returns whether we hold the content key afterwards.
     pub async fn recover_sealed_key(&self, listing_key: &RecordKey) -> MarketResult<bool> {
+        let interval = key_delivery::SEALED_KEY_POLL_INTERVAL;
         self.recover_sealed_key_from(
             &self.dht,
             listing_key,
-            key_delivery::SEALED_KEY_POLL_ATTEMPTS,
-            key_delivery::SEALED_KEY_POLL_INTERVAL,
+            Duration::ZERO,
+            interval * key_delivery::SEALED_KEY_POLL_ATTEMPTS,
+            interval,
         )
         .await
     }
 
+    /// Spawn [`Self::recover_sealed_key`]'s watch-driven wait for a listing
+    /// we expect to have won, unless one is already running for it.
+    ///
+    /// Waits [`KEY_RECOVERY_GRACE`] first so the app_call fast path can
+    /// deliver, then up to [`KEY_RECOVERY_TIMEOUT`] for the seller to
+    /// publish the sealed key.  Runs detached: never blocks the caller (the
+    /// monitor loop or the update dispatcher).
+    pub(super) fn spawn_sealed_key_recovery(self: &Arc<Self>, listing_key: RecordKey) {
+        if !self.key_recoveries.lock().insert(listing_key.clone()) {
+            return;
+        }
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            let recovered = tokio::select! {
+                () = this.shutdown.cancelled() => None,
+                result = this.recover_sealed_key_from(
+                    &this.dht,
+                    &listing_key,
+                    KEY_RECOVERY_GRACE,
+                    KEY_RECOVERY_TIMEOUT,
+                    KEY_RECOVERY_FALLBACK_POLL,
+                ) => Some(result),
+            };
+            match recovered {
+                Some(Ok(true)) => debug!("Holding the content key for listing {listing_key}"),
+                Some(Ok(false)) => {
+                    warn!(
+                        "No content key for listing {listing_key} after {KEY_RECOVERY_TIMEOUT:?}"
+                    );
+                }
+                Some(Err(e)) => warn!("Sealed key recovery for listing {listing_key} failed: {e}"),
+                None => {}
+            }
+            this.key_recoveries.lock().remove(&listing_key);
+        });
+    }
+
+    /// Wait `grace`, then read the listing's sealed-key subkey on every
+    /// change and at least every `poll` until the key is held or `timeout`
+    /// (counted after the grace) passes.
     async fn recover_sealed_key_from<D: DhtStore>(
         &self,
         dht: &D,
         listing_key: &RecordKey,
-        attempts: u32,
-        interval: std::time::Duration,
+        grace: Duration,
+        timeout: Duration,
+        poll: Duration,
     ) -> MarketResult<bool> {
-        let Some(stored) =
-            key_delivery::poll_sealed_transfer(dht, listing_key, attempts, interval, || async {
-                self.get_decryption_key(listing_key).await.is_some()
-            })
-            .await
-        else {
-            return Ok(self.get_decryption_key(listing_key).await.is_some());
-        };
+        // Subscribe first: a publish during the grace period wakes the
+        // first wait instead of being missed.
+        let mut waker = ChangeWaker::watching(
+            dht,
+            listing_key,
+            ValueSubkeyRangeSet::single(subkeys::SEALED_CONTENT_KEY),
+        )
+        .await;
+        tokio::time::sleep(grace).await;
+        let deadline = Instant::now() + timeout;
 
-        let (message, signer) = AuctionMessage::from_signed_bytes(&stored)?;
+        let done = || async { self.get_decryption_key(listing_key).await.is_some() };
+        loop {
+            let stored =
+                key_delivery::poll_sealed_transfer(dht, listing_key, 1, Duration::ZERO, done).await;
+            if let Some(stored) = stored {
+                return self.accept_stored_transfer(dht, listing_key, &stored).await;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if done().await || remaining.is_zero() {
+                return Ok(self.get_decryption_key(listing_key).await.is_some());
+            }
+            waker.wait(poll.min(remaining)).await;
+        }
+    }
+
+    /// Authenticate a stored sealed-key transfer and accept it.
+    async fn accept_stored_transfer<D: DhtStore>(
+        &self,
+        dht: &D,
+        listing_key: &RecordKey,
+        stored: &[u8],
+    ) -> MarketResult<bool> {
+        let (message, signer) = AuctionMessage::from_signed_bytes(stored)?;
         let AuctionMessage::DecryptionHashTransfer {
             listing_key: sealed_for,
             winner,
@@ -764,7 +844,7 @@ mod tests {
                 .unwrap();
 
             assert!(winner
-                .recover_sealed_key_from(&dht, &listing, 2, POLL)
+                .recover_sealed_key_from(&dht, &listing, Duration::ZERO, POLL * 2, POLL)
                 .await
                 .unwrap());
             assert_eq!(
@@ -772,7 +852,7 @@ mod tests {
                 Some("c0ffee")
             );
             assert!(!loser
-                .recover_sealed_key_from(&dht, &listing, 2, POLL)
+                .recover_sealed_key_from(&dht, &listing, Duration::ZERO, POLL * 2, POLL)
                 .await
                 .unwrap());
             assert!(loser.get_decryption_key(&listing).await.is_none());
@@ -800,7 +880,7 @@ mod tests {
                 .unwrap();
 
             assert!(!winner
-                .recover_sealed_key_from(&dht, &listing, 2, POLL)
+                .recover_sealed_key_from(&dht, &listing, Duration::ZERO, POLL * 2, POLL)
                 .await
                 .unwrap());
             assert!(winner.get_decryption_key(&listing).await.is_none());
@@ -817,10 +897,79 @@ mod tests {
             let (_, listing) = mock_listing(&dht, &seller.my_node_id).await;
 
             assert!(!winner
-                .recover_sealed_key_from(&dht, &listing, 3, POLL)
+                .recover_sealed_key_from(&dht, &listing, Duration::ZERO, POLL * 3, POLL)
                 .await
                 .unwrap());
             drop((seller, winner));
+            veilid.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn recovery_wakes_on_the_sellers_later_publish() {
+            use crate::mocks::dht::SharedDhtHandle;
+            let veilid = OfflineVeilid::start().await;
+            let seller = identity_coordinator(&veilid);
+            let winner = Arc::new(identity_coordinator(&veilid));
+            let shared = SharedDhtHandle::new();
+            let seller_dht = shared.create_party_view(seller.my_node_id.clone());
+            let winner_dht = shared.create_party_view(winner.my_node_id.clone());
+            let (record, listing) = mock_listing(&seller_dht, &seller.my_node_id).await;
+
+            // A safety-net poll far beyond the test's patience: only the
+            // watch can wake the winner in time.
+            let slow = Duration::from_mins(1);
+            let waiting = {
+                let (winner, listing) = (Arc::clone(&winner), listing.clone());
+                tokio::spawn(async move {
+                    winner
+                        .recover_sealed_key_from(&winner_dht, &listing, POLL, slow, slow)
+                        .await
+                })
+            };
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let transfer = seller
+                .mpc
+                .sealed_key_transfer(&listing, &winner.my_node_id, "c0ffee")
+                .await
+                .unwrap();
+            seller_dht
+                .set_subkey(&record, subkeys::SEALED_CONTENT_KEY, transfer)
+                .await
+                .unwrap();
+
+            let recovered = tokio::time::timeout(Duration::from_secs(10), waiting)
+                .await
+                .expect("watch did not wake the winner")
+                .unwrap()
+                .unwrap();
+            assert!(recovered);
+            assert_eq!(
+                winner.get_decryption_key(&listing).await.as_deref(),
+                Some("c0ffee")
+            );
+            drop((seller, winner));
+            veilid.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn one_recovery_task_per_listing_and_it_stops_on_shutdown() {
+            let veilid = OfflineVeilid::start().await;
+            let winner = Arc::new(identity_coordinator(&veilid));
+            let listing = make_test_record_key(5);
+
+            winner.spawn_sealed_key_recovery(listing.clone());
+            winner.spawn_sealed_key_recovery(listing.clone());
+            assert_eq!(winner.key_recoveries.lock().len(), 1);
+
+            winner.shutdown.cancel();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !winner.key_recoveries.lock().is_empty() {
+                    tokio::time::sleep(POLL).await;
+                }
+            })
+            .await
+            .expect("recovery task outlived shutdown");
+            drop(winner);
             veilid.shutdown().await;
         }
 
