@@ -8,7 +8,7 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-use super::{MpcMessage, MpcTunnelProxy, SEND_PIPELINE_DEPTH};
+use super::{ChunkMeta, MpcMessage, MpcTunnelProxy, SEND_PIPELINE_DEPTH};
 use crate::error::{MarketError, MarketResult};
 use crate::veilid::peer_routes::import_peer_route;
 use veilid_core::RouteId;
@@ -165,12 +165,20 @@ impl MpcTunnelProxy {
                 }
             };
 
+            let enqueued = std::time::Instant::now();
             debug!(
                 "Outgoing: read {} bytes from TCP for Party {} stream {}",
                 n, target_pid, stream_id
             );
 
             let seq = self.next_send_seq(target_pid, stream_id).await;
+            let chunk = ChunkMeta {
+                stream_id,
+                seq,
+                bytes: n,
+                enqueued,
+            };
+            self.note_chunk_enqueued(target_pid, &chunk);
             let msg = MpcMessage::Data {
                 source_party_id: my_pid,
                 stream_id,
@@ -178,7 +186,6 @@ impl MpcTunnelProxy {
                 payload: buf[..n].to_vec(),
             };
             let signed_data = self.sign_mpc_message(&msg)?;
-            let label = format!("Data P{my_pid}→P{target_pid} s{stream_id} seq{seq}");
 
             // Acquire pipeline slot, then send concurrently
             let Ok(permit) = Arc::clone(&send_sem).acquire_owned().await else {
@@ -188,11 +195,13 @@ impl MpcTunnelProxy {
             let cancel_on_fail = cancel.clone();
             tokio::spawn(async move {
                 if proxy
-                    .send_reliable(target_pid, signed_data, &label)
+                    .send_data_chunk(target_pid, signed_data, chunk)
                     .await
                     .is_err()
                 {
-                    error!("{label}: delivery failed - cancelling tunnel proxy");
+                    error!(
+                        "Data P{my_pid}→P{target_pid} s{stream_id} seq{seq}: delivery failed - cancelling tunnel proxy"
+                    );
                     cancel_on_fail.cancel();
                 }
                 drop(permit);

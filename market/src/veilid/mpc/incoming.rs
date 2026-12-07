@@ -6,7 +6,9 @@ use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 use tracing::{debug, error, info, warn};
 
-use super::{party_port, MpcMessage, MpcTunnelProxy, SessionKey, SEND_PIPELINE_DEPTH};
+use super::reorder::InboundChunk;
+use super::stats::TARGET;
+use super::{party_port, ChunkMeta, MpcMessage, MpcTunnelProxy, SessionKey, SEND_PIPELINE_DEPTH};
 use crate::error::{MarketError, MarketResult};
 use crate::veilid::bid_announcement::bincode_deserialize_limited;
 use crate::veilid::peer_routes::import_peer_route;
@@ -264,15 +266,15 @@ impl MpcTunnelProxy {
             // Flush any buffered data that arrived before this Open.
             if let Some(buffered) = buffered {
                 let mut to_write = Vec::new();
-                for (seq, payload) in buffered {
-                    let ordered = self.deliver_ordered(session_key, seq, payload).await;
+                for chunk in buffered {
+                    let ordered = self.deliver_ordered(session_key, chunk).await;
                     to_write.extend(ordered);
                 }
                 if !to_write.is_empty() {
                     info!(
                         "Open: flushing {} pending payloads ({} bytes total) for ({}, {})",
                         to_write.len(),
-                        to_write.iter().map(Vec::len).sum::<usize>(),
+                        to_write.iter().map(|c| c.payload.len()).sum::<usize>(),
                         source_party_id,
                         stream_id
                     );
@@ -322,6 +324,7 @@ impl MpcTunnelProxy {
                         Ok(n) => n,
                     };
 
+                    let enqueued = std::time::Instant::now();
                     debug!(
                         "Response relay: read {} bytes from local MP-SPDZ for ({}, {})",
                         n, target_pid, stream_id
@@ -336,6 +339,13 @@ impl MpcTunnelProxy {
                         .await;
 
                     let seq = proxy.next_send_seq(target_pid, stream_id).await;
+                    let chunk = ChunkMeta {
+                        stream_id,
+                        seq,
+                        bytes: n,
+                        enqueued,
+                    };
+                    proxy.note_chunk_enqueued(target_pid, &chunk);
                     let msg = MpcMessage::Data {
                         source_party_id: my_pid,
                         stream_id,
@@ -346,16 +356,16 @@ impl MpcTunnelProxy {
                         break;
                     };
 
-                    let label = format!("Reply P{my_pid}→P{target_pid} s{stream_id} seq{seq}");
-
                     let Ok(permit) = Arc::clone(&reply_sem).acquire_owned().await else {
                         break;
                     };
                     let p = proxy.clone();
                     let c = cancel.clone();
                     tokio::spawn(async move {
-                        if p.send_reliable(target_pid, data, &label).await.is_err() {
-                            error!("{label}: delivery failed - cancelling tunnel proxy");
+                        if p.send_data_chunk(target_pid, data, chunk).await.is_err() {
+                            error!(
+                                "Reply P{my_pid}→P{target_pid} s{stream_id} seq{seq}: delivery failed - cancelling tunnel proxy"
+                            );
                             c.cancel();
                         }
                         drop(permit);
@@ -376,8 +386,19 @@ impl MpcTunnelProxy {
         seq: u64,
         payload: Vec<u8>,
     ) -> MarketResult<()> {
-        let data_start = std::time::Instant::now();
+        let chunk = InboundChunk::new(seq, payload);
         let session_key: SessionKey = (source_party_id, stream_id);
+        if let Some(s) = self.inner.stats.peer(source_party_id) {
+            s.record_arrival(chunk.payload.len());
+        }
+        tracing::trace!(
+            target: TARGET,
+            peer = source_party_id,
+            stream = stream_id,
+            seq,
+            bytes = chunk.payload.len(),
+            "chunk arrived"
+        );
 
         // Held until this message's in-order payloads are enqueued (see
         // `lock_session_delivery`): per-stream reorder -> enqueue stays atomic
@@ -387,13 +408,14 @@ impl MpcTunnelProxy {
         let _delivery_guard = self.lock_session_delivery(session_key).await;
 
         // Session not yet open: buffered with seq for reorder on flush.
-        let Some(payload) = self.buffer_if_no_session(session_key, seq, payload).await? else {
+        let arrived = chunk.arrived;
+        let Some(chunk) = self.buffer_if_no_session(session_key, chunk).await? else {
             return Ok(());
         };
 
         // Reorder: deliver_ordered returns payloads ready to write in seq order
         let t_reorder = std::time::Instant::now();
-        let ordered = self.deliver_ordered(session_key, seq, payload).await;
+        let ordered = self.deliver_ordered(session_key, chunk).await;
         let reorder_elapsed = t_reorder.elapsed();
         if ordered.is_empty() {
             debug!(
@@ -402,7 +424,7 @@ impl MpcTunnelProxy {
                 stream_id,
                 seq,
                 reorder_elapsed,
-                data_start.elapsed()
+                arrived.elapsed()
             );
             return Ok(());
         }
@@ -418,7 +440,7 @@ impl MpcTunnelProxy {
             stream_id,
             seq,
             reorder_elapsed,
-            data_start.elapsed()
+            arrived.elapsed()
         );
         Ok(())
     }
@@ -434,8 +456,8 @@ impl MpcTunnelProxy {
     pub(super) async fn register_session(
         &self,
         session_key: SessionKey,
-        make_sender: impl FnOnce() -> tokio::sync::mpsc::Sender<Vec<u8>>,
-    ) -> Option<(usize, Option<Vec<(u64, Vec<u8>)>>)> {
+        make_sender: impl FnOnce() -> tokio::sync::mpsc::Sender<InboundChunk>,
+    ) -> Option<(usize, Option<Vec<InboundChunk>>)> {
         let mut sessions = self.inner.sessions.lock().await;
         if sessions.contains_key(&session_key) {
             return None;
@@ -458,17 +480,16 @@ impl MpcTunnelProxy {
     pub(super) async fn buffer_if_no_session(
         &self,
         session_key: SessionKey,
-        seq: u64,
-        payload: Vec<u8>,
-    ) -> MarketResult<Option<Vec<u8>>> {
+        chunk: InboundChunk,
+    ) -> MarketResult<Option<InboundChunk>> {
         let sessions = self.inner.sessions.lock().await;
         if sessions.contains_key(&session_key) {
-            return Ok(Some(payload));
+            return Ok(Some(chunk));
         }
         debug!(
             "Data: buffering seq {} ({} bytes) for pending session ({}, {})",
-            seq,
-            payload.len(),
+            chunk.seq,
+            chunk.payload.len(),
             session_key.0,
             session_key.1
         );
@@ -476,14 +497,14 @@ impl MpcTunnelProxy {
         let total: usize = pending
             .values()
             .flat_map(|v| v.iter())
-            .map(|(_, p)| p.len())
+            .map(|c| c.payload.len())
             .sum();
-        if total + payload.len() > 10 * 1024 * 1024 {
+        if total + chunk.payload.len() > 10 * 1024 * 1024 {
             return Err(MarketError::Network(
                 "MPC pending data buffer exceeded 10MB limit".into(),
             ));
         }
-        pending.entry(session_key).or_default().push((seq, payload));
+        pending.entry(session_key).or_default().push(chunk);
         drop(pending);
         drop(sessions);
         Ok(None)
