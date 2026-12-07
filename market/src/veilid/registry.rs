@@ -28,6 +28,9 @@ const TRANSIENT_RETRY_INITIAL_DELAY: Duration = Duration::from_millis(250);
 
 /// Bound on compare-and-merge retries when flushing the shared master registry.
 const REGISTRY_FLUSH_MAX_ATTEMPTS: u32 = 5;
+/// Least time between two anti-entropy write-backs from one node: readers
+/// that see a gap at once would otherwise all race to write the same union.
+const ANTI_ENTROPY_MIN_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Derive a deterministic VLD0 keypair from the network key.
 ///
@@ -124,6 +127,8 @@ pub struct RegistryOperations {
     /// When the replica last merged a read of the master registry record
     /// (startup seed or [`Self::fetch_registry`] with `force_refresh`).
     last_network_read: Option<Instant>,
+    /// When a read last wrote our entries back (see [`Self::fetch_registry`]).
+    last_anti_entropy_flush: Option<Instant>,
 }
 
 impl RegistryOperations {
@@ -149,6 +154,7 @@ impl RegistryOperations {
             seller_catalog: None,
             local_registry: MarketRegistry::default(),
             last_network_read: None,
+            last_anti_entropy_flush: None,
         }
     }
 
@@ -645,8 +651,12 @@ impl RegistryOperations {
                 // the gap writes the union back.
                 let network_lacks_ours = remote.clone().merge(&self.local_registry);
                 self.local_registry.merge(&remote);
-                if network_lacks_ours {
+                let due = self
+                    .last_anti_entropy_flush
+                    .is_none_or(|at| at.elapsed() >= ANTI_ENTROPY_MIN_INTERVAL);
+                if network_lacks_ours && due {
                     debug!("DHT registry lacks entries we hold; flushing the union");
+                    self.last_anti_entropy_flush = Some(Instant::now());
                     if let Err(e) = self.flush_registry_to_dht().await {
                         warn!("Registry anti-entropy flush failed: {e}");
                     }
