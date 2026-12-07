@@ -1,6 +1,6 @@
 # Registry subkey sharding (deferred design note)
 
-Status: proposal, NOT implemented. Scope: `src/veilid/registry.rs`, `src/veilid/registry_types.rs`.
+Status: proposal, NOT merged. A prototype exists on branch `idiom/registry-shards` (`d0462ce`, see section 10). Scope: `src/veilid/registry.rs`, `src/veilid/registry_types.rs`.
 
 ## 1. Motivation
 
@@ -85,3 +85,18 @@ Devnet E2E:
 - Forced subkey collision between two nodes.
 - Watch delivery on per-subkey changes; node restart and re-registration.
 - Mixed-version run to confirm the flag-day guard (old node cannot silently join a v2 network).
+
+## 10. Prototype result (2026-12-07)
+
+`idiom/registry-shards` implements sections 2-5 (`dflt(64)`, versioned key
+derivation, own-subkey writes, inspect-then-get reads, 64-subkey watch).
+Unit tests pass. On the 40-node devnet (bench mascot N=10 x3, shamir N=6 x3)
+it ran with no subkey collisions, yet one shamir trial still had one
+participant unable to read one peer's subkey for 60 s, although that peer had
+written it twice. The residual failure is DHT visibility latency for some
+(reader, record) pairs on a fresh devnet, not the same-sequence conflict this
+design removes. The conflict itself is handled on the main line (`idiom/final`) by the jittered
+republish (`AuctionCoordinator::spawn_registry_settle`) and the
+anti-entropy write-back in `RegistryOperations::fetch_registry`. The
+prototype is therefore kept unmerged; reconsider it for capacity (section 6)
+rather than for convergence.
