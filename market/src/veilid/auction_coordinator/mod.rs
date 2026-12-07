@@ -51,6 +51,16 @@ pub(super) enum BufferedMpcSignal {
     },
 }
 
+impl BufferedMpcSignal {
+    /// The sender and kind: a newer signal replaces an older one in its slot.
+    const fn slot(&self) -> (&PublicKey, bool) {
+        match self {
+            Self::RouteAnnouncement { party_pubkey, .. } => (party_pubkey, false),
+            Self::Ready { party_pubkey, .. } => (party_pubkey, true),
+        }
+    }
+}
+
 /// Max buffered signals per listing before oldest entries are evicted.
 const MPC_SIGNAL_BUFFER_CAP: usize = 50;
 /// Buffered signals older than this (seconds) are discarded on replay.
@@ -355,6 +365,9 @@ impl AuctionCoordinator {
         {
             let mut buf = self.buffered_mpc_signals.lock().await;
             let entry = buf.entry(listing_key.clone()).or_default();
+            // One slot per (party, kind): a party re-sending (or replaying)
+            // its signal replaces it instead of evicting other parties'.
+            entry.retain(|s| s.slot() != signal.slot());
             if entry.len() >= MPC_SIGNAL_BUFFER_CAP {
                 entry.pop_front();
             }
