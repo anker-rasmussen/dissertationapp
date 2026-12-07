@@ -794,10 +794,14 @@ impl MpcOrchestrator {
         let mp_spdz_dir = std::env::var(config::MP_SPDZ_DIR_ENV)
             .unwrap_or_else(|_| config::DEFAULT_MP_SPDZ_DIR.to_string());
 
-        // Generate hosts file in temp dir (MP-SPDZ needs a real file for -ip)
+        // Generate hosts file in temp dir (MP-SPDZ needs a real file for -ip).
+        // The name is per node, not just per listing: co-located parties
+        // (devnet, E2E) share temp_dir(), and each party's cleanup guard
+        // removes its file, which would otherwise yank it from under a
+        // party whose MP-SPDZ is still opening it ("Error opening HOSTS").
         let listing_key_str = listing_key.to_string();
         let listing_prefix = listing_key_str.get(5..15).unwrap_or("unknown");
-        let hosts_file_name = format!("HOSTS-{listing_prefix}");
+        let hosts_file_name = format!("HOSTS-{listing_prefix}-{}", self.node_offset);
         let hosts_file_path = std::env::temp_dir().join(&hosts_file_name);
 
         // Write hosts file with all parties as localhost (Veilid handles actual routing)
