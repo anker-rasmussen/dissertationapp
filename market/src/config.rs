@@ -77,12 +77,6 @@ pub const VEILID_LISTEN_ADDR_ENV: &str = "VEILID_LISTEN_ADDR";
 /// Format: "ip:port" (e.g., "100.64.0.1:5180"). When unset, computed from offset.
 pub const VEILID_PUBLIC_ADDRESS_ENV: &str = "VEILID_PUBLIC_ADDRESS";
 
-/// Default update channel capacity for Veilid updates.
-pub const DEFAULT_UPDATE_CHANNEL_CAPACITY: usize = 4096;
-
-/// Default timeout for MPC execution.
-pub const DEFAULT_MPC_EXECUTION_TIMEOUT_SECS: u64 = 3600;
-
 /// Slow-AppCall-handler warning threshold (receipt to reply).
 ///
 /// Peers performing nested app_calls block on our reply, so a slow handler
@@ -209,11 +203,6 @@ pub const MAX_AUCTION_RETRIES: u32 = 3;
 /// before it is silently dropped from the pending queue.
 pub const MAX_BID_ANNOUNCE_RETRIES: u32 = 5;
 
-// --- DHT Retry ---
-
-/// Initial delay for DHT retry with exponential backoff (ms).
-pub const DHT_RETRY_INITIAL_DELAY_MS: u64 = 50;
-
 /// Environment variable to override the MPC protocol binary.
 pub const MPC_PROTOCOL_ENV: &str = "MPC_PROTOCOL";
 
@@ -238,10 +227,6 @@ pub struct MarketConfig {
     pub insecure_storage: bool,
     /// Port offset for devnet deployments (base port = 5150).
     pub node_offset: u16,
-    /// Timeout (seconds) for MPC execution.
-    pub mpc_execution_timeout_secs: u64,
-    /// Capacity for Veilid update channel.
-    pub update_channel_capacity: usize,
     /// Maximum seconds to wait for network attachment.
     pub max_attachment_wait_secs: u64,
     /// Override listen address for Veilid protocol sockets (e.g., "0.0.0.0" for tailnet).
@@ -325,8 +310,6 @@ impl MarketConfig {
             mp_spdz_dir,
             insecure_storage,
             node_offset,
-            mpc_execution_timeout_secs: DEFAULT_MPC_EXECUTION_TIMEOUT_SECS,
-            update_channel_capacity: DEFAULT_UPDATE_CHANNEL_CAPACITY,
             max_attachment_wait_secs: 180,
             listen_addr,
             public_addr,
@@ -346,8 +329,6 @@ impl Default for MarketConfig {
             mp_spdz_dir: DEFAULT_MP_SPDZ_DIR.into(),
             insecure_storage: false,
             node_offset: DEFAULT_NODE_OFFSET,
-            mpc_execution_timeout_secs: DEFAULT_MPC_EXECUTION_TIMEOUT_SECS,
-            update_channel_capacity: DEFAULT_UPDATE_CHANNEL_CAPACITY,
             max_attachment_wait_secs: 180,
             listen_addr: None,
             public_addr: None,
