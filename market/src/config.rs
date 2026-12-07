@@ -99,6 +99,22 @@ pub const DEFAULT_MPC_PROTOCOL: &str = "mascot-party.x";
 /// the wrong winner. Change this together with that bit length.
 pub const MAX_BID: u64 = (1 << 15) - 1;
 
+// --- Veilid node ---
+
+/// Connection-table capacity for market nodes (`network.max_connections`).
+///
+/// veilid-core's library default is 32, but veilid-server ships 256 and a
+/// market node is a full node: it relays for other nodes' safety/private
+/// routes and talks to every route hop of every MPC peer. On a 40-node
+/// devnet each node holds ~42 TCP peers, so at 32 the table is permanently
+/// full and Veilid LRU-evicts live connections. Veilid binds outbound TCP to
+/// its listen port, so the evicted pair reconnects on the same 4-tuple and
+/// the connect sits in SYN-SENT for 1/3/7 s (SYN retransmit backoff); route
+/// hops forwarding to the node give up after the 5 s connection timeout and
+/// the routed `app_call` is lost, costing the sender a full 5 s RPC timeout.
+/// Matching veilid-server's default removes the eviction churn.
+pub const VEILID_MAX_CONNECTIONS: u32 = 256;
+
 // --- MPC Orchestrator ---
 
 /// Delay before first route collection check (allows late parties to publish).
