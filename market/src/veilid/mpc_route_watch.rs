@@ -18,6 +18,9 @@ use crate::traits::DhtStore;
 
 /// Notifications buffered between the per-record forwarders and the consumer.
 const EVENT_CAPACITY: usize = 32;
+/// Bound on one subscription (open + watch round trip); route exchange waits
+/// for all of them, and an unwatched record is still covered by the poll.
+const SUBSCRIBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// A peer's route subkey changed (or may have changed).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,14 +50,21 @@ impl PeerRouteWatches {
         let (tx, events) = mpsc::channel(EVENT_CAPACITY);
         let mut forwarders = JoinSet::new();
         let subscribed = futures::future::join_all(targets.iter().map(|(_, bid_key)| {
-            dht.watch_subkeys(bid_key, ValueSubkeyRangeSet::single(bid_subkeys::MPC_ROUTE))
+            tokio::time::timeout(
+                SUBSCRIBE_TIMEOUT,
+                dht.watch_subkeys(bid_key, ValueSubkeyRangeSet::single(bid_subkeys::MPC_ROUTE)),
+            )
         }))
         .await;
         for ((bidder, bid_key), watch) in targets.iter().zip(subscribed) {
             let mut watch = match watch {
-                Ok(watch) => watch,
-                Err(e) => {
+                Ok(Ok(watch)) => watch,
+                Ok(Err(e)) => {
                     debug!(key = %bid_key, "Route watch unavailable for {bidder}: {e}");
+                    continue;
+                }
+                Err(_) => {
+                    debug!(key = %bid_key, "Route watch for {bidder} timed out");
                     continue;
                 }
             };

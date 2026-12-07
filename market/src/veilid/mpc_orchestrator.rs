@@ -1053,10 +1053,12 @@ impl MpcOrchestrator {
             config::MPC_BARRIER_POLL_SECS,
         ));
         tick.tick().await; // consume the immediate first tick
+                           // Its first tick fires at once: watches only report publishes made
+                           // after they were installed, so one read covers routes peers had
+                           // already written to their bid records.
         let mut safety_poll = tokio::time::interval(std::time::Duration::from_secs(
             config::MPC_ROUTE_SAFETY_POLL_SECS,
         ));
-        safety_poll.tick().await;
 
         loop {
             let received = {
