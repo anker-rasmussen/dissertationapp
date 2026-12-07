@@ -554,6 +554,8 @@ impl MpcTunnelProxy {
         }
         if let Ok(mut delivery_locks) = self.inner.delivery_locks.try_lock() {
             delivery_locks.clear();
+        } else {
+            all_cleared = false;
         }
         if let Ok(mut send_seqs) = self.inner.send_seqs.try_lock() {
             send_seqs.clear();
@@ -574,6 +576,7 @@ impl MpcTunnelProxy {
                 proxy.inner.pending_data.lock().await.clear();
                 proxy.inner.recv_state.lock().await.clear();
                 proxy.inner.send_seqs.lock().await.clear();
+                proxy.inner.delivery_locks.lock().await.clear();
             });
         } else {
             error!(
@@ -682,14 +685,6 @@ impl MpcTunnelProxy {
         tx
     }
 
-    /// Enqueue reorder-ready payloads onto the session's writer channel.
-    ///
-    /// `bytes_recv` accounting and the traffic log are updated here, at
-    /// enqueue time, so the semantics match the previous synchronous-write
-    /// behaviour.  The actual TCP write happens asynchronously in the
-    /// per-session writer task, so this never blocks on a slow/stalled
-    /// local TCP write — only the sending session's channel can apply
-    /// backpressure, not the global `sessions` lock.
     /// Serialize everything between "is this session open / which payloads are
     /// now in order" and "they are on the session's writer channel".
     ///
@@ -719,6 +714,14 @@ impl MpcTunnelProxy {
         lock.lock_owned().await
     }
 
+    /// Enqueue reorder-ready payloads onto the session's writer channel.
+    ///
+    /// `bytes_recv` accounting and the traffic log are updated here, at
+    /// enqueue time, so the semantics match the previous synchronous-write
+    /// behaviour.  The actual TCP write happens asynchronously in the
+    /// per-session writer task, so this never blocks on a slow/stalled
+    /// local TCP write — only the sending session's channel can apply
+    /// backpressure, not the global `sessions` lock.
     pub(super) async fn enqueue_ordered_payloads(
         &self,
         session_key: SessionKey,
