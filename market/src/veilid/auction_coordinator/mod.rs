@@ -11,7 +11,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
-use veilid_core::{PublicKey, RecordKey, RouteBlob, RouteId, VeilidAPI};
+use veilid_core::{PublicKey, RecordKey, RouteBlob, VeilidAPI};
 
 use super::auction_logic::AuctionLogic;
 use super::bid_announcement::{
@@ -30,6 +30,7 @@ use crate::marketplace::PublicListing;
 use crate::traits::{DhtStore, SystemTimeProvider};
 
 mod broadcast;
+mod broadcast_route;
 mod handlers;
 mod monitor;
 mod signing;
@@ -71,10 +72,9 @@ type CoordinatorLogic = AuctionLogic<DHTOperations, SystemTimeProvider>;
 /// 2. `pending_seller_registrations`
 /// 3. `owned_listings`
 /// 4. `pending_bid_announcements`
-/// 5. `my_route_blob`
-/// 6. `broadcast_route_id`
-/// 7. `buffered_mpc_signals`
-/// 8. `bid_registry_lock`
+/// 5. `broadcast_route`
+/// 6. `buffered_mpc_signals`
+/// 7. `bid_registry_lock`
 ///
 /// Never hold any of these locks across an `.await` point if possible.
 /// If an async call is needed under lock, re-acquire the lock after awaiting.
@@ -98,10 +98,9 @@ pub struct AuctionCoordinator {
     /// Bid announcements that failed to broadcast (no routes yet) and need retry.
     /// Tuple: (listing_key, bid_record_key, retry_count)
     pub(super) pending_bid_announcements: Mutex<Vec<(RecordKey, RecordKey, u32)>>,
-    /// Our own broadcast private route blob (published to the registry).
-    pub(super) my_route_blob: Mutex<Option<Vec<u8>>>,
-    /// RouteId of the broadcast route (used as MPC route for keepalive reuse).
-    pub(super) broadcast_route_id: Mutex<Option<RouteId>>,
+    /// Our own broadcast private route (published to the registry, lent to
+    /// MPC sessions as their receive route).
+    pub(super) broadcast_route: Mutex<broadcast_route::BroadcastRoute>,
     /// MPC signals received before the listing was watched (no route manager yet).
     pub(super) buffered_mpc_signals: Mutex<HashMap<RecordKey, VecDeque<BufferedMpcSignal>>>,
     /// Serialises writes to BID_ANNOUNCEMENTS for any listing we own.
@@ -181,8 +180,7 @@ impl AuctionCoordinator {
             pending_seller_registrations: Arc::new(Mutex::new(Vec::new())),
             pending_bid_announcements: Mutex::new(Vec::new()),
             bid_registry_lock: Mutex::new(()),
-            my_route_blob: Mutex::new(None),
-            broadcast_route_id: Mutex::new(None),
+            broadcast_route: Mutex::default(),
             buffered_mpc_signals: Mutex::new(HashMap::new()),
             shutdown,
             monitor_handle: std::sync::Mutex::new(None),
@@ -542,7 +540,7 @@ impl AuctionCoordinator {
     /// bids, otherwise bid announcements silently fail because there
     /// are no peer routes to deliver them to.
     pub async fn has_broadcast_route(&self) -> bool {
-        self.broadcast_route_id.lock().await.is_some()
+        self.broadcast_route.lock().await.is_some()
     }
 
     /// Check if this node owns (created) the given listing.
@@ -653,14 +651,10 @@ impl AuctionCoordinator {
     pub async fn shutdown(&self) {
         info!("AuctionCoordinator shutting down - releasing resources");
 
-        // Release broadcast route
-        let route_id = self.broadcast_route_id.lock().await.take();
-        if let Some(route_id) = route_id {
-            if let Err(e) = crate::veilid::peer_routes::release_own_route(&self.api, route_id) {
-                warn!("Failed to release broadcast route: {}", e);
-            } else {
-                info!("Released broadcast route");
-            }
+        // Release broadcast route (and any retired ones still lent to MPC)
+        let released = self.broadcast_route.lock().await.release_all(&self.api);
+        if released > 0 {
+            info!("Released {} broadcast route(s)", released);
         }
 
         // Delete owned listing DHT records

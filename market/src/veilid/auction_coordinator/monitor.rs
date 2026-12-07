@@ -1,10 +1,11 @@
 //! Background monitoring, route management, and auction-end orchestration.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tracing::{debug, error, info, warn};
-use veilid_core::{PrivateSpec, RecordKey, Sequencing, Stability, CRYPTO_KIND_VLD0};
+use veilid_core::{PrivateSpec, RecordKey, RouteId, Sequencing, Stability, CRYPTO_KIND_VLD0};
 
+use super::broadcast_route::{should_allocate, RouteChangeOutcome};
 use super::AuctionCoordinator;
 use crate::config;
 use crate::error::{MarketError, MarketResult};
@@ -12,8 +13,9 @@ use crate::marketplace::PublicListing;
 use crate::veilid::peer_routes::allocate_own_route;
 
 impl AuctionCoordinator {
-    /// Handle `VeilidUpdate::RouteChange`: re-import dead remote routes and
-    /// recreate dead own routes for all active MPC route managers.
+    /// Handle `VeilidUpdate::RouteChange`: drop a dead broadcast route (the
+    /// monitor reallocates it), re-import dead remote routes and recreate
+    /// dead own routes for all active MPC route managers.
     pub async fn handle_route_change(
         &self,
         dead_routes: Vec<veilid_core::RouteId>,
@@ -31,6 +33,15 @@ impl AuctionCoordinator {
                 "RouteChange: {} dead remote routes",
                 dead_remote_routes.len()
             );
+        }
+
+        let outcome = self.broadcast_route.lock().await.handle_route_change(
+            &self.api,
+            &dead_routes,
+            &dead_remote_routes,
+        );
+        if outcome == RouteChangeOutcome::Dead {
+            info!("Broadcast route died; monitor will allocate a replacement");
         }
 
         // Refresh route managers (MPC coordination routes)
@@ -76,9 +87,9 @@ impl AuctionCoordinator {
         }
     }
 
-    /// Create a private route for this node and register it in the master registry
-    /// so that other nodes can send us messages via `Target::RouteId`.
-    async fn create_and_register_broadcast_route(&self) -> MarketResult<()> {
+    /// Allocate a new broadcast route and make it current, releasing the
+    /// previous one (deferred while an MPC session still borrows it).
+    async fn allocate_broadcast_route(&self) -> MarketResult<()> {
         // Allocates and self-imports (required for deliverability).
         let route_blob = allocate_own_route(
             &self.api,
@@ -91,26 +102,62 @@ impl AuctionCoordinator {
         )
         .await?;
 
-        let blob_bytes = route_blob.blob.clone();
-
         info!(
             "Created broadcast private route: {} ({} bytes)",
             route_blob.route_id,
-            blob_bytes.len()
+            route_blob.blob.len()
         );
-
-        // Store locally (blob + route ID for MPC reuse)
-        *self.broadcast_route_id.lock().await = Some(route_blob.route_id.clone());
-        *self.my_route_blob.lock().await = Some(blob_bytes.clone());
-
-        // Publish to master registry
-        let mut ops = self.registry_ops.lock().await;
-        ops.register_route(&self.my_node_id.to_string(), blob_bytes)
-            .await?;
-        drop(ops);
-
-        info!("Broadcast route registered in master registry");
+        self.broadcast_route
+            .lock()
+            .await
+            .replace(&self.api, route_blob);
         Ok(())
+    }
+
+    /// Register the current broadcast route blob in the master registry so
+    /// that other nodes can send us messages via `Target::RouteId`.
+    /// Returns the published route id (`None` if no route is allocated).
+    async fn publish_broadcast_route(&self) -> MarketResult<Option<RouteId>> {
+        let current = {
+            let route = self.broadcast_route.lock().await;
+            route.id().cloned().zip(route.blob().map(<[u8]>::to_vec))
+        };
+        let Some((route_id, blob)) = current else {
+            return Ok(None);
+        };
+        self.registry_ops
+            .lock()
+            .await
+            .register_route(&self.my_node_id.to_string(), blob)
+            .await?;
+        info!("Broadcast route {} registered in master registry", route_id);
+        Ok(Some(route_id))
+    }
+
+    /// Allocate and publish a broadcast route if none is allocated.
+    async fn ensure_broadcast_route(&self) -> MarketResult<()> {
+        if !self.has_broadcast_route().await {
+            self.allocate_broadcast_route().await?;
+            self.publish_broadcast_route().await?;
+        }
+        Ok(())
+    }
+
+    /// End MPC leases on the broadcast route whose session was cleaned up
+    /// (route manager removed), releasing retired routes no longer borrowed.
+    async fn end_broadcast_route_leases(&self) {
+        let sessions: HashSet<RecordKey> = self
+            .mpc
+            .route_managers()
+            .lock()
+            .await
+            .keys()
+            .cloned()
+            .collect();
+        self.broadcast_route
+            .lock()
+            .await
+            .end_leases(&self.api, |listing| sessions.contains(listing));
     }
 
     /// Start background deadline monitoring.
@@ -130,7 +177,10 @@ impl AuctionCoordinator {
                 Err(e) => warn!("Failed to initialise master registry at startup: {}", e),
             }
 
-            let mut broadcast_route_ready = false;
+            // Post-MPC unlinkability refresh requested but not yet done.
+            let mut refresh_pending = false;
+            // Broadcast route id last registered in the master registry.
+            let mut published_route: Option<RouteId> = None;
             let mut auction_retries: HashMap<RecordKey, u32> = HashMap::new();
 
             let mut tick_count: u32 = 0;
@@ -144,38 +194,42 @@ impl AuctionCoordinator {
                 }
                 tick_count = tick_count.wrapping_add(1);
 
-                // The MPC orchestrator sets this flag after MPC execution
-                // finishes (active_auctions.remove).  Routes go stale during
-                // MPC (keepalive is suppressed) and peers in a subsequent
-                // auction need fresh blobs immediately.
-                let mpc_just_finished = monitor_self.mpc.take_needs_route_refresh();
+                monitor_self.end_broadcast_route_leases().await;
 
-                // Create broadcast route on first tick, then refresh every 12 ticks
-                // (~60s) to prevent relay nodes from dropping stale routes.
-                let should_refresh_route =
-                    !broadcast_route_ready || tick_count.is_multiple_of(12) || mpc_just_finished;
-                if should_refresh_route {
-                    if monitor_self.mpc.has_active_auctions().await {
-                        debug!(
-                            "Skipping broadcast route refresh at tick {} while MPC is active",
-                            tick_count
-                        );
-                    } else {
-                        if mpc_just_finished {
-                            info!("MPC finished - forcing immediate broadcast route refresh");
+                // The MPC orchestrator sets this flag once a session's route
+                // manager is cleaned up: a fresh broadcast route keeps relay
+                // nodes from linking the next auction to this one.  There is
+                // no periodic refresh; Veilid tests our allocated routes and
+                // reports dead ones via RouteChange (see handle_route_change).
+                refresh_pending |= monitor_self.mpc.take_needs_route_refresh();
+                let has_route = monitor_self.has_broadcast_route().await;
+                let mpc_active = monitor_self.mpc.has_active_auctions().await;
+                if should_allocate(has_route, refresh_pending, mpc_active) {
+                    if has_route {
+                        info!("MPC finished - refreshing broadcast route");
+                    }
+                    match monitor_self.allocate_broadcast_route().await {
+                        Ok(()) => refresh_pending = false,
+                        Err(e) => {
+                            warn!("Broadcast route not ready yet (tick {}): {}", tick_count, e);
                         }
-                        match monitor_self.create_and_register_broadcast_route().await {
-                            Ok(()) => {
-                                if broadcast_route_ready {
-                                    debug!("Broadcast route refreshed (tick {})", tick_count);
-                                } else {
-                                    info!("Broadcast route ready (tick {})", tick_count);
-                                }
-                                broadcast_route_ready = true;
-                            }
-                            Err(e) => {
-                                warn!("Broadcast route not ready yet (tick {}): {}", tick_count, e);
-                            }
+                    }
+                } else if refresh_pending {
+                    debug!(
+                        "Deferring broadcast route refresh at tick {} while MPC is active",
+                        tick_count
+                    );
+                }
+
+                let current_route = monitor_self.broadcast_route.lock().await.id().cloned();
+                if current_route.is_some() && current_route != published_route {
+                    match monitor_self.publish_broadcast_route().await {
+                        Ok(id) => published_route = id,
+                        Err(e) => {
+                            warn!(
+                                "Failed to publish broadcast route (tick {}): {}",
+                                tick_count, e
+                            );
                         }
                     }
                 }
@@ -190,7 +244,7 @@ impl AuctionCoordinator {
                 }
 
                 // Retry any bid announcements that failed due to missing routes
-                if broadcast_route_ready {
+                if current_route.is_some() {
                     monitor_self.retry_pending_bid_announcements().await;
                 }
 
@@ -324,10 +378,8 @@ impl AuctionCoordinator {
 
         // Ensure we have a broadcast route published before MPC route exchange.
         // Avoid forced re-allocation here to reduce route churn during exchange.
-        if self.my_route_blob.lock().await.is_none() {
-            if let Err(e) = self.create_and_register_broadcast_route().await {
-                warn!("Failed to create broadcast route before MPC: {}", e);
-            }
+        if let Err(e) = self.ensure_broadcast_route().await {
+            warn!("Failed to create broadcast route before MPC: {}", e);
         }
 
         // Fetch peer route blobs for MPC route broadcasting, waiting briefly for
@@ -366,13 +418,15 @@ impl AuctionCoordinator {
             .await;
         };
 
-        // Pass our broadcast route (kept alive by keepalive task) for MPC reuse.
-        // The route manager marks it as "borrowed" so retries won't release it.
-        let broadcast_route = {
-            let rid = self.broadcast_route_id.lock().await.clone();
-            let blob = self.my_route_blob.lock().await.clone();
-            rid.zip(blob)
-        };
+        // Lend our broadcast route to the MPC session as its receive route.
+        // The route manager marks it as "borrowed" so it never releases it;
+        // the lease keeps it allocated across a broadcast refresh until the
+        // session's route manager is cleaned up.
+        let broadcast_route = self
+            .broadcast_route
+            .lock()
+            .await
+            .lease(&self.api, listing_key);
 
         self.mpc
             .handle_auction_end(
