@@ -142,33 +142,37 @@ async fn main() {
         std::process::exit(1);
     }
 
-    // Wait for attachment + peers
+    // Wait for attachment, then for enough peers, within one 180s budget
+    let ready_timeout = std::time::Duration::from_secs(180);
     let start = std::time::Instant::now();
-    loop {
+    if let Err(e) = node.wait_for_attachment(ready_timeout).await {
+        error!("Node not ready after 180s: {}", e);
+        std::process::exit(1);
+    }
+    let remaining = ready_timeout.saturating_sub(start.elapsed());
+    let peers_ready = node
+        .wait_for_state(remaining, |s| {
+            s.is_attached && !s.node_ids.is_empty() && s.peer_count >= 4
+        })
+        .await;
+    if let Some(state) = peers_ready {
+        info!(
+            "Node ready: {} peers, {} IDs ({}s)",
+            state.peer_count,
+            state.node_ids.len(),
+            start.elapsed().as_secs()
+        );
+    } else {
+        // Proceed anyway if attached with IDs
         let state = node.state();
-        if state.is_attached && !state.node_ids.is_empty() && state.peer_count >= 4 {
-            info!(
-                "Node ready: {} peers, {} IDs ({}s)",
-                state.peer_count,
-                state.node_ids.len(),
-                start.elapsed().as_secs()
-            );
-            break;
-        }
-        if start.elapsed().as_secs() > 180 {
-            // Proceed anyway if attached with IDs
-            let state = node.state();
-            if state.is_attached && !state.node_ids.is_empty() {
-                warn!(
-                    "Peer wait timeout, proceeding with {} peers",
-                    state.peer_count
-                );
-                break;
-            }
+        if !state.is_attached || state.node_ids.is_empty() {
             error!("Node not ready after 180s");
             std::process::exit(1);
         }
-        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+        warn!(
+            "Peer wait timeout, proceeding with {} peers",
+            state.peer_count
+        );
     }
 
     // Build coordinator

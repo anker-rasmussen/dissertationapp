@@ -351,6 +351,20 @@ impl Default for MarketConfig {
     }
 }
 
+/// Env var: set to `1`/`true` to keep this node's Veilid identity (and so its
+/// node ID and market signing key) across restarts. Off by default so E2E
+/// runs get fresh identities.
+pub const PERSIST_IDENTITY_ENV: &str = "MARKET_PERSIST_IDENTITY";
+
+/// File in the node's data dir holding its persistent 32-byte Ed25519 seed (mode 0600).
+pub const IDENTITY_SEED_FILE: &str = "node_identity.key";
+
+/// Whether `MARKET_PERSIST_IDENTITY` asks for a persistent node identity.
+#[must_use]
+pub fn persist_identity_enabled() -> bool {
+    std::env::var(PERSIST_IDENTITY_ENV).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
