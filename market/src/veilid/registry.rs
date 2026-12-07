@@ -622,16 +622,34 @@ impl RegistryOperations {
                 .await
                 .map_err(|e| MarketError::Dht(format!("Failed to get registry value: {e}")))?;
             self.last_network_read = Some(Instant::now());
-            if let Some(v) = value.filter(|v| !v.data().is_empty()) {
-                match MarketRegistry::from_cbor(v.data()) {
-                    Ok(remote) => {
-                        debug!(
-                            remote_sellers = remote.sellers.len(),
-                            "Merged DHT registry into local replica"
-                        );
-                        self.local_registry.merge(&remote);
+            let remote = match value.filter(|v| !v.data().is_empty()) {
+                Some(v) => match MarketRegistry::from_cbor(v.data()) {
+                    Ok(remote) => Some(remote),
+                    Err(e) => {
+                        warn!("Registry data corrupted, ignoring DHT read: {}", e);
+                        None
                     }
-                    Err(e) => warn!("Registry data corrupted, ignoring DHT read: {}", e),
+                },
+                None => Some(MarketRegistry::default()),
+            };
+            if let Some(remote) = remote {
+                debug!(
+                    remote_sellers = remote.sellers.len(),
+                    "Merged DHT registry into local replica"
+                );
+                // Anti-entropy: concurrent flushes of this shared subkey can
+                // each report success while the network keeps only one of
+                // them, so an entry we hold may be missing from what peers
+                // read, with nothing to ever re-send it (bench: a node's
+                // route stayed invisible to a peer for 60+ s). Whoever reads
+                // the gap writes the union back.
+                let network_lacks_ours = remote.clone().merge(&self.local_registry);
+                self.local_registry.merge(&remote);
+                if network_lacks_ours {
+                    debug!("DHT registry lacks entries we hold; flushing the union");
+                    if let Err(e) = self.flush_registry_to_dht().await {
+                        warn!("Registry anti-entropy flush failed: {e}");
+                    }
                 }
             }
         }

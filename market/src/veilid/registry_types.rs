@@ -94,7 +94,10 @@ impl MarketRegistry {
     /// for the same pubkey, so squatters lose to proof, not to arrival order.
     /// Does not use `version` since it is only bumped by individual `add_*` calls
     /// for DHT conflict detection.
-    pub fn merge(&mut self, other: &Self) {
+    ///
+    /// Returns whether `self` changed, i.e. `other` held something `self` lacked.
+    pub fn merge(&mut self, other: &Self) -> bool {
+        let mut changed = false;
         for seller in &other.sellers {
             if self.sellers.len() >= 200 {
                 break;
@@ -106,9 +109,11 @@ impl MarketRegistry {
             {
                 if !existing.is_self_bound() && seller.is_self_bound() {
                     existing.clone_from(seller);
+                    changed = true;
                 }
             } else {
                 self.sellers.push(seller.clone());
+                changed = true;
             }
         }
         for route in &other.routes {
@@ -120,11 +125,14 @@ impl MarketRegistry {
                 if route.registered_at > existing.registered_at {
                     existing.route_blob.clone_from(&route.route_blob);
                     existing.registered_at = route.registered_at;
+                    changed = true;
                 }
             } else {
                 self.routes.push(route.clone());
+                changed = true;
             }
         }
+        changed
     }
 
     /// Add or update a seller entry, keyed by pubkey.
@@ -224,4 +232,39 @@ pub struct RegistryEntry {
     pub reserve_price: u64,
     /// When the auction ends (unix timestamp).
     pub auction_end: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn route(node: &str, at: u64) -> RouteEntry {
+        RouteEntry {
+            node_id: node.into(),
+            route_blob: vec![1],
+            registered_at: at,
+        }
+    }
+
+    #[test]
+    fn merge_reports_whether_anything_was_new() {
+        let mut ours = MarketRegistry::default();
+        ours.add_route(route("a", 1));
+        let mut network = MarketRegistry::default();
+        network.add_route(route("b", 1));
+
+        // The network lacks "a": merging ours into a copy of it changes it.
+        assert!(network.clone().merge(&ours));
+        assert!(ours.merge(&network));
+        // Now ours covers the network, and merging again is a no-op.
+        assert!(!network.clone().merge(&MarketRegistry::default()));
+        assert!(!ours.merge(&network));
+        assert!(network.merge(&ours));
+
+        // A fresher route for a known node counts; a staler one does not.
+        let mut fresher = MarketRegistry::default();
+        fresher.add_route(route("a", 2));
+        assert!(ours.merge(&fresher));
+        assert!(!ours.merge(&network));
+    }
 }
