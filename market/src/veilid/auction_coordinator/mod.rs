@@ -696,6 +696,39 @@ impl AuctionCoordinator {
     /// `AuctionMessage` (covers `WinnerDecryptionRequest`, etc.).
     /// Returns NACK `[0x00]` only for genuine MPC messages when no tunnel
     /// exists (sender should retry).
+    /// AppCall entry point used by the update dispatcher.
+    ///
+    /// Bid announcements are acknowledged before they are processed:
+    /// validating one reads the bidder's BidRecord (and possibly the listing)
+    /// from the DHT, which can take the full ~10s DHT timeout on a cold
+    /// network, while the sender broadcasts to its peers one `app_call` at a
+    /// time - a held reply delayed the announcement to every later peer,
+    /// including the seller (slow-AppCall warnings of exactly 10000 ms, then a
+    /// bidder missing from the seller's registry). The ACK only ever meant
+    /// "received": rejections are logged, never NACKed, and the sender does
+    /// not look at the reply body.
+    async fn process_app_call_dispatched(
+        self: &Arc<Self>,
+        message: Vec<u8>,
+    ) -> MarketResult<Vec<u8>> {
+        if let Ok((payload, signer)) =
+            super::bid_announcement::SignedEnvelope::verify_and_unwrap(&message)
+        {
+            if let Ok(msg @ AuctionMessage::BidAnnouncement { .. }) =
+                AuctionMessage::from_bytes(&payload)
+            {
+                let this = Arc::clone(self);
+                tokio::spawn(async move {
+                    if let Err(e) = this.handle_auction_message(msg, signer).await {
+                        warn!("Bid announcement handling failed: {e}");
+                    }
+                });
+                return Ok(vec![0x01]);
+            }
+        }
+        self.process_app_call(message).await
+    }
+
     pub async fn process_app_call(&self, message: Vec<u8>) -> MarketResult<Vec<u8>> {
         debug!("process_app_call: {} bytes received", message.len());
 
@@ -846,7 +879,9 @@ impl AuctionCoordinator {
                 tokio::spawn(async move {
                     let call_id = call.id();
                     let received_at = std::time::Instant::now();
-                    let result = this.process_app_call(call.message().to_vec()).await;
+                    let result = this
+                        .process_app_call_dispatched(call.message().to_vec())
+                        .await;
                     // A handler that holds its reply for seconds stalls the peer's
                     // nested app_call chain (the 2026-07 dispatcher bug presented as
                     // "network timeouts"). Make that delay visible on the receiving side.
