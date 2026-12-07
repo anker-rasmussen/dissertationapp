@@ -40,12 +40,18 @@ pub struct PeerRouteWatches {
 impl PeerRouteWatches {
     /// Watch `targets` (bidder, bid record).  Records that cannot be watched
     /// are skipped: the caller's slow poll still covers them.
+    ///
+    /// Subscriptions are made concurrently: each one is a network round trip
+    /// (open + watch), and route exchange waits for all of them.
     pub async fn new<D: DhtStore>(dht: &D, targets: &[(PublicKey, RecordKey)]) -> Self {
         let (tx, events) = mpsc::channel(EVENT_CAPACITY);
         let mut forwarders = JoinSet::new();
-        for (bidder, bid_key) in targets {
-            let subkeys = ValueSubkeyRangeSet::single(bid_subkeys::MPC_ROUTE);
-            let mut watch = match dht.watch_subkeys(bid_key, subkeys).await {
+        let subscribed = futures::future::join_all(targets.iter().map(|(_, bid_key)| {
+            dht.watch_subkeys(bid_key, ValueSubkeyRangeSet::single(bid_subkeys::MPC_ROUTE))
+        }))
+        .await;
+        for ((bidder, bid_key), watch) in targets.iter().zip(subscribed) {
+            let mut watch = match watch {
                 Ok(watch) => watch,
                 Err(e) => {
                     debug!(key = %bid_key, "Route watch unavailable for {bidder}: {e}");

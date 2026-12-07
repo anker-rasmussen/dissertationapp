@@ -852,8 +852,7 @@ impl MpcTunnelProxy {
     /// For messages whose loss is harmless (e.g. post-MPC `Close`, where the
     /// peer may already have finished and released its route).  A single
     /// `app_call` is made, bounded by Veilid's own app_call timeout; any
-    /// failure is logged at debug and returned to the caller, who is expected
-    /// to ignore it.
+    /// failure is logged at debug and otherwise ignored.
     pub(super) async fn send_best_effort(&self, target_pid: usize, data: Vec<u8>, label: &str) {
         let Ok(ctx) = self.inner.routing.mpc() else {
             debug!("{label}: no routing context, skipping (best-effort)");
