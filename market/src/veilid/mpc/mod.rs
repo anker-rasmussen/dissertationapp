@@ -846,6 +846,34 @@ impl MpcTunnelProxy {
         self.send_with_retries(target_pid, data, label, None).await
     }
 
+    /// Send a control message exactly once, best-effort: no retries, no route
+    /// re-import, no failure/slow-call telemetry at WARN level.
+    ///
+    /// For messages whose loss is harmless (e.g. post-MPC `Close`, where the
+    /// peer may already have finished and released its route).  A single
+    /// `app_call` is made, bounded by Veilid's own app_call timeout; any
+    /// failure is logged at debug and returned to the caller, who is expected
+    /// to ignore it.
+    pub(super) async fn send_best_effort(&self, target_pid: usize, data: Vec<u8>, label: &str) {
+        let Ok(ctx) = self.inner.routing.mpc() else {
+            debug!("{label}: no routing context, skipping (best-effort)");
+            return;
+        };
+        let Some(route) = self.get_party_route(target_pid).await else {
+            debug!("{label}: no route for Party {target_pid}, skipping (best-effort)");
+            return;
+        };
+        let start = Instant::now();
+        match ctx.app_call(Target::RouteId(route), data).await {
+            Ok(reply) if reply.first() == Some(&0x01) => {
+                self.inner.app_calls_sent.fetch_add(1, Ordering::Relaxed);
+                debug!("{label}: delivered in {:?}", start.elapsed());
+            }
+            Ok(_) => debug!("{label}: NACK from Party {target_pid} (best-effort, not retried)"),
+            Err(e) => debug!("{label}: not delivered to Party {target_pid}: {e} (best-effort)"),
+        }
+    }
+
     /// [`Self::send_reliable`] for a Data chunk: runs inside a `chunk` span
     /// (peer, stream, seq, bytes) and feeds the per-peer telemetry.
     pub(super) async fn send_data_chunk(

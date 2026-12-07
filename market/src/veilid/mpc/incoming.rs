@@ -317,7 +317,7 @@ impl MpcTunnelProxy {
                                 let label = format!(
                                     "Close (on error) P{my_pid}→P{target_pid} s{stream_id}"
                                 );
-                                let _ = proxy.send_reliable(target_pid, close_data, &label).await;
+                                proxy.send_best_effort(target_pid, close_data, &label).await;
                             }
                             break;
                         }

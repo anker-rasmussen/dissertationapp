@@ -225,7 +225,7 @@ impl MpcTunnelProxy {
             };
             if let Ok(close_data) = self.sign_mpc_message(&close_msg) {
                 let label = format!("Close P{my_pid}→P{target_pid} s{stream_id}");
-                let _ = self.send_reliable(target_pid, close_data, &label).await;
+                self.send_best_effort(target_pid, close_data, &label).await;
             }
         }
 
