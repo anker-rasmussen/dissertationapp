@@ -12,6 +12,10 @@ use crate::error::{MarketError, MarketResult};
 
 use super::super::bid_announcement::{AuctionMessage, BidAnnouncementRegistry};
 
+/// How long a winner waits for its own MPC result when the seller's challenge
+/// arrives first.
+const CHALLENGE_SELF_RESULT_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
 impl AuctionCoordinator {
     pub(super) async fn handle_bid_announcement(
         &self,
@@ -95,9 +99,19 @@ impl AuctionCoordinator {
             return Ok(());
         }
 
-        if !self.mpc.is_expected_winner(&listing_key).await {
-            warn!("Rejecting challenge for listing {listing_key}: node is not expected winner");
-            return Ok(());
+        // The seller sends the challenge as soon as its own MPC party exits, which
+        // can be a few ms before ours has parsed the same output and marked us as
+        // the expected winner (seen with release builds, where MASCOT is fast).
+        // Rejecting outright loses the challenge and the key delivery with it,
+        // so give our own MPC result a bounded grace period to land. Handlers run
+        // detached from the update dispatcher, so waiting here blocks nothing.
+        let deadline = tokio::time::Instant::now() + CHALLENGE_SELF_RESULT_GRACE;
+        while !self.mpc.is_expected_winner(&listing_key).await {
+            if tokio::time::Instant::now() >= deadline {
+                warn!("Rejecting challenge for listing {listing_key}: node is not expected winner");
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         info!("Challenge accepted for listing {listing_key}: node is expected winner");
 
