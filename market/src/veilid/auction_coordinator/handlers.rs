@@ -9,6 +9,8 @@ use crate::config::{now_unix, subkeys};
 use crate::error::MarketResult;
 
 use super::super::bid_announcement::BidAnnouncementRegistry;
+use super::super::registry::RegistryOperations;
+use tokio::sync::Mutex;
 
 impl AuctionCoordinator {
     pub(super) async fn handle_bid_announcement(
@@ -412,81 +414,28 @@ impl AuctionCoordinator {
             seller_pubkey, catalog_key, signing_hex
         );
 
-        // Check registry state without holding lock across .await
-        let has_registry = {
-            let ops = self.registry_ops.lock().await;
-            ops.master_registry_key().is_some()
-        };
-
-        if has_registry {
-            // Re-acquire for the async register_seller call
-            let mut ops = self.registry_ops.lock().await;
-            if let Err(e) = ops
-                .register_seller(
-                    &seller_pubkey.to_string(),
-                    &catalog_key.to_string(),
-                    &signing_hex,
-                )
-                .await
-            {
-                warn!("Failed to register seller {}: {}", seller_pubkey, e);
-            }
-        } else {
-            info!(
-                "Master registry key not yet known, buffering SellerRegistration from {}",
-                seller_pubkey
-            );
-            self.buffer_seller_registration((seller_pubkey, catalog_key, signing_hex))
-                .await;
-        }
+        // Registering needs the registry lock and a DHT flush, which can take
+        // seconds while another registry operation is in flight. The sender
+        // only waits for our ACK, so queue the entry (cheap) and register it
+        // off the reply path; a slow reply stalls the sender's broadcast loop.
+        self.pending_seller_registrations.lock().await.push((
+            seller_pubkey,
+            catalog_key,
+            signing_hex,
+        ));
+        self.spawn_seller_registration_drain();
         Ok(())
     }
 
-    /// Buffer a SellerRegistration until the master registry key is known.
-    ///
-    /// The caller saw no key, but a concurrent RegistryAnnouncement may have
-    /// set it and drained the buffer before our push (handlers run on
-    /// spawned tasks).  The announcement sets the key *before* draining, so
-    /// re-checking after the push and replaying closes the window.
-    pub(super) async fn buffer_seller_registration(&self, entry: (PublicKey, RecordKey, String)) {
-        self.pending_seller_registrations.lock().await.push(entry);
-        let has_registry = self
-            .registry_ops
-            .lock()
-            .await
-            .master_registry_key()
-            .is_some();
-        if has_registry {
-            self.replay_pending_seller_registrations().await;
-        }
-    }
-
-    /// Drain buffered SellerRegistrations into the master registry.
-    async fn replay_pending_seller_registrations(&self) {
-        let pending = {
-            let mut buf = self.pending_seller_registrations.lock().await;
-            std::mem::take(&mut *buf)
-        };
-        if pending.is_empty() {
-            return;
-        }
-        info!("Replaying {} buffered SellerRegistrations", pending.len());
-        for (seller_pubkey, catalog_key, signing_hex) in pending {
-            let mut ops = self.registry_ops.lock().await;
-            if let Err(e) = ops
-                .register_seller(
-                    &seller_pubkey.to_string(),
-                    &catalog_key.to_string(),
-                    &signing_hex,
-                )
-                .await
-            {
-                warn!(
-                    "Failed to register buffered seller {}: {}",
-                    seller_pubkey, e
-                );
-            }
-        }
+    /// Register buffered SellerRegistrations in the background once the
+    /// master registry key is known (no-op until then: a RegistryAnnouncement
+    /// or our own startup open sets the key and drains again).
+    fn spawn_seller_registration_drain(&self) {
+        let registry_ops = Arc::clone(&self.registry_ops);
+        let pending = Arc::clone(&self.pending_seller_registrations);
+        tokio::spawn(async move {
+            drain_pending_seller_registrations(&registry_ops, &pending).await;
+        });
     }
 
     pub(super) async fn handle_registry_announcement(
@@ -520,20 +469,54 @@ impl AuctionCoordinator {
             }
         };
 
-        // Phase 1b: seed local replica from DHT now that we know the key
+        // Phase 2: seed the local replica from the DHT and drain buffered
+        // SellerRegistrations. Both are DHT round-trips under the registry
+        // lock, so run them off the AppCall reply path.
         if should_replay {
-            let mut ops = self.registry_ops.lock().await;
-            if let Err(e) = ops.fetch_registry(true).await {
-                warn!("Failed to seed local replica from DHT: {}", e);
-            }
-            drop(ops);
-        }
-
-        // Phase 2: drain pending registrations and replay (locks acquired separately)
-        if should_replay {
-            self.replay_pending_seller_registrations().await;
+            let registry_ops = Arc::clone(&self.registry_ops);
+            let pending = Arc::clone(&self.pending_seller_registrations);
+            tokio::spawn(async move {
+                if let Err(e) = registry_ops.lock().await.fetch_registry(true).await {
+                    warn!("Failed to seed local replica from DHT: {}", e);
+                }
+                drain_pending_seller_registrations(&registry_ops, &pending).await;
+            });
+        } else {
+            // The key may have been set by our own startup open after a
+            // SellerRegistration was buffered; peers re-announce periodically,
+            // so use that as the retry tick for anything still buffered.
+            self.spawn_seller_registration_drain();
         }
         Ok(())
+    }
+}
+
+/// Register every buffered SellerRegistration, if the master registry key is
+/// known. Entries stay buffered otherwise.
+async fn drain_pending_seller_registrations(
+    registry_ops: &Mutex<RegistryOperations>,
+    pending: &Mutex<Vec<(PublicKey, RecordKey, String)>>,
+) {
+    if registry_ops.lock().await.master_registry_key().is_none() {
+        return;
+    }
+    let entries = std::mem::take(&mut *pending.lock().await);
+    if entries.is_empty() {
+        return;
+    }
+    debug!("Registering {} buffered SellerRegistrations", entries.len());
+    for (seller_pubkey, catalog_key, signing_hex) in entries {
+        let mut ops = registry_ops.lock().await;
+        if let Err(e) = ops
+            .register_seller(
+                &seller_pubkey.to_string(),
+                &catalog_key.to_string(),
+                &signing_hex,
+            )
+            .await
+        {
+            warn!("Failed to register seller {}: {}", seller_pubkey, e);
+        }
     }
 }
 
@@ -572,14 +555,23 @@ mod tests {
             .await
             .expected_master_registry_key();
         coord.handle_registry_announcement(expected).await.unwrap();
+        let seller_sk = ed25519_dalek::SigningKey::generate(&mut rand::thread_rng());
         coord
-            .buffer_seller_registration((
-                make_test_public_key(5),
+            .handle_seller_registration(
+                crate::veilid::identity::identity_public_key(&seller_sk),
                 make_test_record_key(5),
-                "00".repeat(32),
-            ))
-            .await;
-        assert!(coord.pending_seller_registrations.lock().await.is_empty());
+                seller_sk.verifying_key().to_bytes(),
+            )
+            .await
+            .unwrap();
+        // The drain runs off the reply path; it must still empty the buffer.
+        let drained = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !coord.pending_seller_registrations.lock().await.is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(drained.is_ok(), "buffered SellerRegistration was stranded");
         drop(coord);
         veilid.shutdown().await;
     }
