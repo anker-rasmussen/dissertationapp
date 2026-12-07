@@ -190,7 +190,9 @@ fn env_list<T: std::str::FromStr>(key: &str, default: Vec<T>) -> Vec<T> {
     std::env::var(key)
         .ok()
         .map(|v| {
-            v.split_whitespace()
+            // Whitespace- or comma-separated ("3 5" or "3,5").
+            v.split(|c: char| c.is_whitespace() || c == ',')
+                .filter(|s| !s.is_empty())
                 .filter_map(|s| s.parse().ok())
                 .collect::<Vec<T>>()
         })
@@ -747,7 +749,10 @@ fn parse_bench_lines(lines: &[String]) -> BenchMetrics {
 /// node never reached an MPC result.
 fn extract_won_lost(lines: &[String]) -> Option<bool> {
     for line in lines {
-        if line.contains("I won - waiting for seller's challenge") {
+        // Both winner paths: "I won - waiting for seller's challenge" and
+        // "I won - answering seller challenge that arrived before our MPC
+        // result" (the challenge was buffered and replayed).
+        if line.contains("I won - ") {
             return Some(true);
         }
         if line.contains("I lost - cleaning up route manager") {
@@ -1994,6 +1999,11 @@ mod tests {
             "2026-01-01T00:00:00Z INFO I won - waiting for seller's challenge (WinnerDecryptionRequest)".to_string(),
         ];
         assert_eq!(extract_won_lost(&won), Some(true));
+        let won_early = vec![
+            "INFO I won - answering seller challenge that arrived before our MPC result"
+                .to_string(),
+        ];
+        assert_eq!(extract_won_lost(&won_early), Some(true));
         let lost = vec!["INFO I lost - cleaning up route manager".to_string()];
         assert_eq!(extract_won_lost(&lost), Some(false));
         assert_eq!(extract_won_lost(&["no marker".to_string()]), None);
