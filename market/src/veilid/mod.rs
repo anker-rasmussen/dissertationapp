@@ -12,6 +12,7 @@ pub mod bid_ops;
 pub mod bid_storage;
 pub mod dht;
 pub mod identity;
+pub mod key_delivery;
 pub mod listing_ops;
 pub mod mpc;
 mod mpc_execution;
