@@ -25,8 +25,24 @@ the key.
 - Winner: either path leads to `accept_sealed_key`. That checks the seller
   signature (signer == `listing.seller` identity), opens the blob with its own
   signing secret (`decapsulation_key_from_signing_secret` + `hpke_open`) and
-  stores the key. `AuctionCoordinator::recover_sealed_key` polls the subkey a
-  bounded number of times (10 x 3 s) when the app_call never arrived.
+  stores the key.
+
+## Recovery (watch-driven)
+- When the MPC says we won (`MpcOrchestrator::is_expected_winner`), the
+  monitor (after `handle_auction_end` succeeds) and the challenge handler call
+  `AuctionCoordinator::spawn_sealed_key_recovery`. At most one recovery task
+  runs per listing (`key_recoveries`), detached, and it stops on shutdown.
+- The task subscribes first (`ChangeWaker` on a DHT watch of subkey
+  `SEALED_CONTENT_KEY`), so a publish during the grace period is not missed.
+  It then waits `KEY_RECOVERY_GRACE` (5 s) for the app_call fast path.
+- After that it reads the subkey whenever the watch fires, with a safety-net
+  re-read every `KEY_RECOVERY_FALLBACK_POLL` (10 s) in case a notification
+  is lost or the watch expires. It stops as soon as the key is held, by
+  either path, or after `KEY_RECOVERY_TIMEOUT` (2 min). Each stored value goes
+  through the same seller-signature check as the app_call
+  (`accept_stored_transfer`).
+- `recover_sealed_key` is the on-demand form (no grace; 10 x 3 s bound, also
+  watch-woken) for callers that need the key now.
 
 ## Wire format
 Breaking. `DecryptionHashTransfer.decryption_hash` now carries the hex of the
@@ -43,8 +59,8 @@ nodes cannot complete an auction together.
   derives the X25519 key from it, and the AAD label separates the uses.
 - A malicious seller can still seal a wrong key. That is outside this threat
   model, as before.
-- Recovery is pull-based and bounded. Nothing calls `recover_sealed_key`
-  automatically yet; the follow-up is to call it from the monitor or replace it
-  with `watch_dht_values` on subkey 2.
+- Recovery is bounded (2 min after the grace period). A seller that publishes
+  later than that, or a winner that restarts (its identity is per process
+  run, see `identity-binding.md`), does not get the key automatically.
 - Listings created by older builds have only 2 subkeys. Their durable write
   fails (logged) and only the fast path remains.

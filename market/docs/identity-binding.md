@@ -28,8 +28,16 @@ tied the two together:
 - Checks: `SellerRegistration` needs signer == seller_pubkey. The seller's key
   for a listing is `listing.seller` itself, with no registry or bid-record
   lookup. Bid announcements need signer == bidder == `BidRecord.signing_pubkey`.
-  `expected_bidder_signing_key`, `fetch_bid_index` and `discover_bids` drop
-  BidRecords not bound to their bidder.
+  `fetch_bid_index` and `discover_bids_from_storage` drop BidRecords not bound
+  to their bidder.
+- MPC signals (`MpcRouteAnnouncement`, `MpcReady`, `WinnerBidReveal`) need
+  signer == the named party (`signer_is_identity`), again with no lookup.
+  Membership is a separate check against the session's MPC-input BidIndex
+  (`MpcRouteManager::is_party`): signals from parties outside it are ignored.
+  The reveal is also checked against the committed bid. (Before, the signer was
+  looked up through the DHT bid registry or local announcements, a network read
+  per message that rejected genuine signals whenever the bidder's announcement
+  had not been processed yet: "signer binding not found".)
 - Squatting: conflicts are settled by proof, not by who came first.
   `register_seller` (only ever called with proven entries) replaces a
   conflicting entry. `MarketRegistry::merge` lets a bound entry replace an
